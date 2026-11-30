@@ -2736,10 +2736,14 @@ namespace kamite::menu_screens
                     jbPress(0u, true); // plays it
                 return;
             }
-            if ((now >= 6) != (g_jbTarget >= 6))
-                jbPress(kJbOther, false);
-            else
-                jbPress(g_jbTarget > now ? kJbDown : kJbUp, false);
+            // Straight to the song (K, Nov 30: pointing at song 6 walked through every song above it): the cursor put on
+            // its neighbour in its column, then one step of the game's own onto it (its sound; a move in the list only
+            // writes +0x20, 0x1F6208). A column's first song is reached from below, the others from above.
+            const bool first = g_jbTarget == 0 || g_jbTarget == 6;
+            const int32_t from = first ? g_jbTarget + 1 : g_jbTarget - 1;
+            if (now != from)
+                std::memcpy(at(self + kJbSong), &from, sizeof(from));
+            jbPress(first ? kJbUp : kJbDown, false);
         }
     }
 
