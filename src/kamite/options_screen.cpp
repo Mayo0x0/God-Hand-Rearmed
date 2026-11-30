@@ -143,7 +143,7 @@ namespace kamite::options_screen
         using Text = options_overlay::Row;
 
         // Help lines (K's, Nov 13; SOUND and the game's own rows: drafts / the game's wording).
-        constexpr Text kPresetsText{"PRESETS", "Ready-made setups, from the PS2 original\nto everything Rearmed has."}; // DRAFT
+        constexpr Text kPresetsText{"PRESETS", "Pre-configured settings templates for lazy\npeople who don't want to mess around."}; // K's, Nov 30
         constexpr Text kControlsText{"CONTROLS", "Camera & input settings."};
         // DISPLAY's draft and GRAPHICS taking K's old DISPLAY line (Nov 15: the picture moved to GRAPHICS).
         constexpr Text kDisplayText{"DISPLAY", "Window & screen settings."};

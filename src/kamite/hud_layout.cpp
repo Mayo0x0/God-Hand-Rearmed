@@ -239,17 +239,29 @@ namespace kamite::hud
                    read32(rdram, 0x007995CCu) == 0x26040010u;                                       // a0 = this + 0x10
         }
 
-        // The dog race's gold number (its screen's layout, drawn from 0x1ECE0C: entry 37; K Nov 29: in widescreen the
-        // number sat left of its box): the box and the word GOLD are in the screen's backdrop (the full-screen quad its
-        // draw puts down first, ra 0x1ECDEC), drawn as is (stretched across a wide picture); narrowed about the middle,
-        // the number left them. Drawn as is too, it keeps its 4:3 place in the box (stretched like the word GOLD).
-        constexpr uint32_t kDogRaceTransReturn = 0x001ECE0Cu, kDogRaceGold = 37u;
+        // The dog race's gold number (K Nov 29: in widescreen the number sat left of its box): the box and the word GOLD
+        // are in the screen's backdrop (the full-screen quad its draw puts down first), drawn as is (stretched across a
+        // wide picture); narrowed about the middle, the number left them. Drawn as is too, it keeps its 4:3 place in the
+        // box (stretched like the word GOLD). Two screens draw it (K's F6 dumps, Nov 29 / 30): the pick and bet
+        // (func_001ECC48: backdrop ra 0x1ECDEC, layout from 0x1ECE0C, entry 37) and the results (func_001EDFD8:
+        // backdrop ra 0x1EE17C, layout from 0x1EE19C, entry 20; K Nov 30: still left of its box there).
+        struct DogRaceGold
+        {
+            uint32_t transReturn, entry;
+        };
+        constexpr DogRaceGold kDogRaceGold[] = {{0x001ECE0Cu, 37u}, {0x001EE19Cu, 20u}};
         bool dogRaceGold(const uint8_t *rdram, uint32_t caller, uint32_t layout, uint32_t entry)
         {
-            if (caller != kDogRaceTransReturn || layout < 0x100000u)
+            if (layout < 0x100000u)
                 return false;
-            const uint32_t entries = read32(rdram, layout + idb::kEnt) & PS2_RAM_MASK;
-            return entries != 0u && entry == entries + ent::kSize * kDogRaceGold;
+            for (const DogRaceGold &g : kDogRaceGold)
+            {
+                if (caller != g.transReturn)
+                    continue;
+                const uint32_t entries = read32(rdram, layout + idb::kEnt) & PS2_RAM_MASK;
+                return entries != 0u && entry == entries + ent::kSize * g.entry;
+            }
+            return false;
         }
 
         bool casinoDimmer(const uint8_t *rdram, uint32_t caller, uint32_t layout, uint32_t entry)
