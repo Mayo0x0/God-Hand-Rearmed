@@ -172,4 +172,12 @@ namespace ps2_host_cursor
         if (ours)
             glfwSetCursor(window, g_cursor); // every frame: a frame that set its own shape (rlImGui) gets ours back
     }
+
+    void release()
+    {
+        if (g_cursor && IsWindowReady())
+            glfwDestroyCursor(g_cursor); // GLFW puts any window using it back on the arrow
+        g_cursor = nullptr;
+        g_cursorHeight = 0;
+    }
 }

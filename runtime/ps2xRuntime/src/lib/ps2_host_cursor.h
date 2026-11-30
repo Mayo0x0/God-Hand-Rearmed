@@ -15,4 +15,9 @@ namespace ps2_host_cursor
     // window with the current GL context: raylib's). ours = false leaves the frame's own shape (the launcher's ImGui
     // text and resize pointers).
     void apply(bool ours = true);
+    // Window thread, right before the window closes (raylib's CloseWindow ends GLFW, which frees every cursor): the
+    // pointer is destroyed while GLFW still runs and made again for the next window at its first apply() (Nov 30: the
+    // launcher's borderless window is replaced on Windows; the pointer kept from it was freed memory: no pointer in the
+    // game's menus, and a crash in glfwDestroyCursor once its size changed).
+    void release();
 }

@@ -26,6 +26,7 @@
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2_host_input.h"
+#include "ps2_host_cursor.h"
 void ps2xSetLocalToHostGs(GS *gs); // ps2_memory.cpp: VIF1 FIFO image downloads
 void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capture
 void ps2xRequestGifDump(uint32_t fields, const char *path); // gs/gs_pcsx2_backend.cpp: F10 GIF dump (PCSX2 renderer)
@@ -913,6 +914,7 @@ PS2Runtime::~PS2Runtime()
 
         if (IsWindowReady())
         {
+            ps2_host_cursor::release();
             CloseWindow();
         }
 
@@ -1330,6 +1332,7 @@ void ps2_host_display::openHostWindow(const char *title)
         const Vector2 origin = GetMonitorPosition(GetCurrentMonitor());
         SetWindowState(FLAG_WINDOW_HIDDEN);
         ToggleBorderlessWindowed(); // raylib keeps its flags across CloseWindow: leave them as a plain window's
+        ps2_host_cursor::release(); // the launcher's pointer goes with its window (GLFW frees it), made again below
         CloseWindow();
         SetConfigFlags(FLAG_WINDOW_HIDDEN | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN |
                        (ps2_host_display::vsyncEnabled() ? FLAG_VSYNC_HINT : 0u));
@@ -3886,6 +3889,7 @@ void PS2Runtime::run()
         UnloadTexture(frameTex);
     GSSharedPresent::ShutdownHost();
     ps2_host_input::releaseMouse();
+    ps2_host_cursor::release();
     CloseWindow();
 
     RUNTIME_LOG("[run] exiting loop");

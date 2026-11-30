@@ -4,6 +4,7 @@ Newest first, one line per change; the code comments say how.
 
 ## November 30, 2026
 
+- Mouse: the hand pointer shows in the game's menus again after a fullscreen launcher, and no longer crashes the game when its size changes.
 - Olivia (Pre-Alpha): two taunts of her own in place of Gene's; her pointing hand is now an L.
 - Performance: an object's floor check (the ground along its move since the last frame, every 1.5 m, then the line down to the floor) runs as native code, whole.
 - Performance: IK (setting the feet on the ground: each limb's ground check, its smoothing and the bend of its bones) runs as native code, whole.
