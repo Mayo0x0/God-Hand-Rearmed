@@ -44,6 +44,33 @@ runtime_relocations = "kamite_runtime_relocations.csv"
 # SLUS-21503_6FB69282.pnach "60 Fps" (Puggsy + Claude Ai + Gemini). "frame_hook": always on.
 [patches]
 
+# Local co-op prototype (src/kamite/coop.cpp, KAMITE_COOP=1). func_0031A808 decodes pad port 2 into GameWork+0x7C with
+# source 0 (neutral) in both branches of its STP_PAD2 test; source 2 = port 2's raw buffer (func_0031B560).
+[[patches.conditional]]
+address = "0x0031AF08"
+value = "0x24060002" # addiu a2, zero, 2 (was daddu a2, zero, zero)
+flag = "coop"
+[[patches.conditional]]
+address = "0x0031AF1C"
+value = "0x24060002"
+flag = "coop"
+[[patches.hooks]] # func_0031A808 epilogue, s1 = the pad work: build player 2's pad record (PadRec_update)
+address = "0x0031AF28"
+hook = "km_coop_pad_rec"
+flag = "coop"
+[[patches.hooks]] # func_0031C4E0 epilogue (both branches; the hook skips the title room): make player 2
+address = "0x0031C5A0"
+hook = "km_coop_spawn"
+flag = "coop"
+[[patches.hooks]] # MoveObj: a1 = the object whose move is called next (0x30F160 is the fps60 rand hook)
+address = "0x0030F15C"
+hook = "km_coop_before_move"
+flag = "coop"
+[[patches.hooks]] # MoveObj: back from the move, a0 = that object (0x30F16C is the fps60 rand hook)
+address = "0x0030F170"
+hook = "km_coop_after_move"
+flag = "coop"
+
 # Scripted waits (task family, Nov 2; frame_patches.cpp taskSleep): cTaskWork_sleep stores the frames a script task
 # sleeps (`sh a1,0xE(a0)`); a duration of 2 or more becomes 2N vblanks at 60, sleep(1) (a poll) stays one frame.
 # Case 2026-11-02_13-47-31 (r301's lever: the cannon game stopped the world before the event camera ended: hard lock).

@@ -22,6 +22,7 @@
 // played at 30 merges each pair of samples (a button pressed in either counts, the sticks take the later), so no tap
 // is lost.
 #include "kamite/test_mode.h"
+#include "kamite/coop.h"
 #include "kamite/paths.h"
 #include "kamite/widescreen.h"
 #include "kamite/frame_patches.h"
@@ -1629,6 +1630,8 @@ namespace kamite::test_mode
         // ---- the one pad tap (IOP thread) --------------------------------------------------------------------------
         void padTap(uint32_t port, uint32_t slot, ps2x::iop::PadInputState &state)
         {
+            if (port == 1u && slot == 0u)
+                kamite::coop::testPad2(state); // KAMITE_COOP_TEST_P2: scripted controller 2 (coop.cpp)
             if (port != 0u || slot != 0u)
                 return;
             std::lock_guard<std::mutex> lock(g_mutex);

@@ -1147,6 +1147,10 @@ namespace ps2_host_input
         // player 1's (g_activePad); a controller that went away gives the place back.
         void updateActivePad()
         {
+            // Co-op (KAMITE_COOP, kamite/coop.cpp): each controller is its own player; no taking over player 1.
+            static const bool coop = [] { const char *v = std::getenv("KAMITE_COOP"); return v && *v && *v != '0'; }();
+            if (coop)
+                return;
             namespace gp = ps2_host_gamepads;
             if (g_activePad >= 0 && !gp::connected(g_activePad))
             {

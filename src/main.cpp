@@ -29,6 +29,7 @@
 #include "kamite/style_presets.h"
 #include "kamite/strafing_tiger.h"
 #include "kamite/buck_breaker.h"
+#include "kamite/coop.h"
 #include "kamite/mash_assist.h"
 #include "kamite/punish_fit.h"
 #include "kamite/npc_poses.h"
@@ -1272,6 +1273,7 @@ int main(int argc, char *argv[])
         kamite::installFrameWait(); // the main loop waits for the next frame without spinning (KAMITE_FRAME_WAIT=0: spins)
         // 60 FPS mode, L3 dash, and the game-frame count for the F3 overlay (a hook at the top of the main loop).
         kamite::installFramePatches(runtime);
+        kamite::coop::install(runtime); // KAMITE_COOP=1: local co-op prototype (player 2 = controller 2)
         kamite::test_mode::install(runtime, exeDir); // the case recorder (R3), --replay-case and --test runs (dev-only)
         kamite::installGameOptions(runtime); // [Game] UnlockHard, SkipIntro, RouletteNoOrbs, the stream volumes; Dead Pan
         kamite::texture_slots::install(); // the per-frame texture slots reserve a texture's real VRAM footprint

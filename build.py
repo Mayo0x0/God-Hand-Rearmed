@@ -178,7 +178,8 @@ def game_running():
         if not shutil.which("pgrep"):
             return False
         return subprocess.run(["pgrep", "-f", "-x", f"{EXE}( .*)?"], capture_output=True).returncode == 0
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq GHR.exe", "/NH"], capture_output=True, text=True).stdout
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq GHR.exe", "/NH"], capture_output=True, text=True,
+                         errors="replace").stdout  # non-English Windows prints OEM-codepage text
     return "ghr.exe" in out.lower()
 
 
