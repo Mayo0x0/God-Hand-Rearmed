@@ -15,6 +15,8 @@
 //   - Her skin (the face, arms and chest sheets' skin colours) warmed toward cutscene Olivia's by `skin` (0 = as she is);
 //     the bunny suit's skin (cutscene Olivia's) brought back to the same warmth.
 //   - Gene's spread palm (02): her open hand posed as his goes from 00 to 02, keeping her fingers' shape (hand2 = 2).
+//   - Gene's pointing hand (03): an L, her open hand posed as his goes from 00 to his 03 with his 02's thumb (hand3 = 2;
+//     her taunts, K Nov 30).
 //   - Gene's motions on her: what covers ground scaled by her height / Gene's (`ratio`, from the two heads' tops): the
 //     hips' and the ankle targets' x / z, the root motion (bone 255); the hips' and ankles' heights moved by the
 //     difference of the two skeletons (her legs are Gene's length, so the knees bend as his).
@@ -42,8 +44,12 @@ namespace kamite::olivia_player
         std::vector<uint8_t> elf4Md; // its model as body_detail rebuilt it (empty: its own)
         Costume costume = Costume::Dress;
         float skin = 0.0f;           // 0..1: how far toward cutscene Olivia's skin
+        // Her taunts in place of Gene's two (pl00 139 + SEQ 140, 551 + SEQ 552; the game picks one of the two at random):
+        // MOT and SEQ files made for her skeleton (resources/olivia, tools/models/olivia_taunt.py). Empty: his stay.
+        std::vector<uint8_t> tauntMot[2], tauntSeq[2];
         int hand2 = 0, hand3 = 1;    // her hand for Gene's shape 02 (spread palm) / 03 (pointing): 0 relaxed, 1 fist,
-                                     // 2 (02 only) a spread palm made from her relaxed hand by Gene's 00 -> 02
+                                     // 2 for 02: a spread palm made from her relaxed hand by Gene's 00 -> 02; for 03: an
+                                     // L (index and thumb out) made from it by Gene's 00 -> his 03 with his 02's thumb
     };
 
     struct Built
@@ -51,7 +57,7 @@ namespace kamite::olivia_player
         std::vector<uint8_t> body;
         float ratio = 1.0f;            // her height / Gene's
         float hipDy = 0.0f, ankleDy = 0.0f;
-        int nodes = 0, motions = 0, channels = 0, skinColours = 0, spreadHands = 0;
+        int nodes = 0, motions = 0, channels = 0, skinColours = 0, spreadHands = 0, lHands = 0, taunts = 0;
         uint32_t textureBytes = 0;
         std::string error;
     };

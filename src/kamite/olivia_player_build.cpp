@@ -271,6 +271,7 @@ namespace kamite::olivia_player
         struct HandMesh
         {
             std::vector<V3> pos;
+            std::vector<uint32_t> uv;                      // the two s16 texture coordinates as one word (0: none)
             std::vector<std::pair<uint32_t, uint32_t>> at; // (buffer offset, vertex) per vertex
             std::vector<std::array<uint32_t, 3>> tris;
         };
@@ -278,10 +279,12 @@ namespace kamite::olivia_player
         {
             HandMesh h;
             forEachBuffer(m, [&](uint32_t v) {
-                const uint32_t n = r16(m, v + 20), po = r32(m, v), base = static_cast<uint32_t>(h.pos.size());
+                const uint32_t n = r16(m, v + 20), po = r32(m, v), uo = r32(m, v + 8), base = static_cast<uint32_t>(h.pos.size());
+                const bool uvs = uo != 0 && inside(m, v + uo, 4u * n);
                 for (uint32_t k = 0; k < n; ++k)
                 {
                     h.pos.push_back({rf(m, v + po + 16 * k), rf(m, v + po + 16 * k + 4), rf(m, v + po + 16 * k + 8)});
+                    h.uv.push_back(uvs ? r32(m, v + uo + 4 * k) : 0u);
                     h.at.emplace_back(v, k);
                     if (k >= 2 && r32(m, v + po + 16 * k + 12) != 0x8000u)
                         h.tris.push_back({base + k - 2, base + k - 1, base + k});
@@ -290,10 +293,13 @@ namespace kamite::olivia_player
             return h;
         }
 
-        bool spreadHand(Bytes &hers, const Bytes &herBones, const Bytes &geneOpenIn, const Bytes &geneSpreadIn, int handBone)
+        // Her hand (hers, relaxed) posed as Gene's relaxed hand (geneOpen) goes to `posed` (his vertices in geneOpen's
+        // order, model space).
+        bool transferHand(Bytes &hers, const Bytes &herBones, const Bytes &geneOpenIn, const std::vector<V3> &posed, int handBone)
         {
-            Bytes geneOpen = geneOpenIn, geneSpread = geneSpreadIn;
-            HandMesh x = handMesh(hers), a = handMesh(geneOpen), b = handMesh(geneSpread);
+            Bytes geneOpen = geneOpenIn;
+            HandMesh x = handMesh(hers), a = handMesh(geneOpen), b;
+            b.pos = posed;
             float hoF[3], goF[3];
             if (a.pos.size() != b.pos.size() || a.pos.size() < 12 || x.pos.size() < 3 || !bindOf(herBones, handBone, hoF) ||
                 !bindOf(geneOpen, handBone, goF))
@@ -452,6 +458,155 @@ namespace kamite::olivia_player
                 }
             }
             return true;
+        }
+
+        bool spreadHand(Bytes &hers, const Bytes &herBones, const Bytes &geneOpen, const Bytes &geneSpreadIn, int handBone)
+        {
+            Bytes geneSpread = geneSpreadIn;
+            return transferHand(hers, herBones, geneOpen, handMesh(geneSpread).pos, handBone);
+        }
+
+        // ---- the L hand (K, Nov 30: Gene's 03 for her taunts, Loser's L at her forehead and Threatening's point): his
+        // relaxed hand (00) posed as his 03 (index out, the rest curled) with his 02's thumb (out to the side: the L),
+        // then onto hers as the spread palm. His 00 and 03 are one mesh in two poses with other strips (432 / 456
+        // vertices): their positions are matched where a texture coordinate belongs to one position in each, then across
+        // the triangles (a triangle with two matched corners has one place for its third). The thumb: within 6 cm of his
+        // 02 thumb's tip (along the mesh, in 00) it is 02's, past 9 cm 03's, a smoothstep between (offline prototype:
+        // tech deck k-pc/olivia-taunts, Nov 30).
+        bool lHand(Bytes &hers, const Bytes &herBones, const Bytes &geneOpenIn, const Bytes &geneSpreadIn, const Bytes &genePointIn, int handBone)
+        {
+            Bytes geneOpen = geneOpenIn, geneSpread = geneSpreadIn, genePoint = genePointIn;
+            const HandMesh a = handMesh(geneOpen), s = handMesh(geneSpread), c = handMesh(genePoint);
+            if (a.pos.size() != s.pos.size() || a.pos.size() < 12 || c.pos.size() < 12)
+                return false;
+            // unique positions and the triangles between them
+            const auto unique = [](const HandMesh &h, std::vector<V3> &u, std::vector<size_t> &idx) {
+                idx.resize(h.pos.size());
+                for (size_t i = 0; i < h.pos.size(); ++i)
+                {
+                    size_t k = 0;
+                    while (k < u.size() && std::fabs(u[k][0] - h.pos[i][0]) + std::fabs(u[k][1] - h.pos[i][1]) + std::fabs(u[k][2] - h.pos[i][2]) > 1e-6)
+                        ++k;
+                    if (k == u.size())
+                        u.push_back(h.pos[i]);
+                    idx[i] = k;
+                }
+            };
+            std::vector<V3> u0, u3;
+            std::vector<size_t> i0, i3;
+            unique(a, u0, i0);
+            unique(c, u3, i3);
+            if (u0.size() != u3.size())
+                return false;
+            const size_t n = u0.size();
+            const auto tris = [](const HandMesh &h, const std::vector<size_t> &idx) {
+                std::vector<std::array<size_t, 3>> t;
+                for (const auto &q : h.tris)
+                {
+                    const std::array<size_t, 3> v{idx[q[0]], idx[q[1]], idx[q[2]]};
+                    if (v[0] != v[1] && v[1] != v[2] && v[0] != v[2])
+                        t.push_back(v);
+                }
+                return t;
+            };
+            const auto t0 = tris(a, i0), t3 = tris(c, i3);
+            std::vector<std::vector<uint32_t>> uv0(n), uv3(n);
+            for (size_t i = 0; i < a.pos.size(); ++i)
+                if (std::find(uv0[i0[i]].begin(), uv0[i0[i]].end(), a.uv[i]) == uv0[i0[i]].end())
+                    uv0[i0[i]].push_back(a.uv[i]);
+            for (size_t i = 0; i < c.pos.size(); ++i)
+                if (std::find(uv3[i3[i]].begin(), uv3[i3[i]].end(), c.uv[i]) == uv3[i3[i]].end())
+                    uv3[i3[i]].push_back(c.uv[i]);
+            std::vector<std::vector<size_t>> cand(n);
+            for (size_t k = 0; k < n; ++k)
+                for (size_t j = 0; j < n; ++j)
+                    for (const uint32_t w : uv0[k])
+                        if (std::find(uv3[j].begin(), uv3[j].end(), w) != uv3[j].end())
+                        {
+                            cand[k].push_back(j);
+                            break;
+                        }
+            constexpr size_t kNone = ~size_t{0};
+            std::vector<size_t> m(n, kNone);
+            std::vector<char> used(n, 0);
+            for (size_t k = 0; k < n; ++k)
+                if (cand[k].size() == 1 && !used[cand[k][0]])
+                    m[k] = cand[k][0], used[cand[k][0]] = 1;
+            for (bool changed = true; changed;)
+            {
+                changed = false;
+                for (const auto &t : t0)
+                {
+                    int known = 0, z = -1;
+                    for (int e = 0; e < 3; ++e)
+                        m[t[static_cast<size_t>(e)]] != kNone ? ++known : (z = e);
+                    if (known != 2)
+                        continue;
+                    const size_t p = m[t[static_cast<size_t>((z + 1) % 3)]], q = m[t[static_cast<size_t>((z + 2) % 3)]], v = t[static_cast<size_t>(z)];
+                    std::vector<size_t> opts;
+                    for (const auto &r : t3)
+                        for (int e = 0; e < 3; ++e)
+                        {
+                            const size_t x = r[static_cast<size_t>(e)], y = r[static_cast<size_t>((e + 1) % 3)], w = r[static_cast<size_t>((e + 2) % 3)];
+                            if (((x == p && y == q) || (x == q && y == p)) && !used[w] && std::find(opts.begin(), opts.end(), w) == opts.end())
+                                opts.push_back(w);
+                        }
+                    std::vector<size_t> fit;
+                    for (const size_t o : opts)
+                        if (cand[v].empty() || std::find(cand[v].begin(), cand[v].end(), o) != cand[v].end())
+                            fit.push_back(o);
+                    if (fit.empty())
+                        fit = opts;
+                    if (fit.size() == 1)
+                        m[v] = fit[0], used[fit[0]] = 1, changed = true;
+                }
+            }
+            for (const size_t k : m)
+                if (k == kNone)
+                    return false;
+            // the thumb's tip: his 02's furthest along +z (both hands' thumbs point that way); distances along 00's edges
+            std::vector<V3> u2(n);
+            for (size_t i = 0; i < a.pos.size(); ++i)
+                u2[i0[i]] = s.pos[i];
+            size_t tip = 0;
+            for (size_t k = 1; k < n; ++k)
+                if (u2[k][2] > u2[tip][2])
+                    tip = k;
+            std::vector<std::vector<size_t>> nb(n);
+            for (const auto &t : t0)
+                for (int e = 0; e < 3; ++e)
+                {
+                    const size_t x = t[static_cast<size_t>(e)], y = t[static_cast<size_t>((e + 1) % 3)];
+                    if (std::find(nb[x].begin(), nb[x].end(), y) == nb[x].end())
+                        nb[x].push_back(y), nb[y].push_back(x);
+                }
+            std::vector<double> dist(n, 1e30);
+            std::vector<char> done(n, 0);
+            dist[tip] = 0.0;
+            for (size_t step = 0; step < n; ++step) // Dijkstra, O(n^2): 155 vertices
+            {
+                size_t v = kNone;
+                for (size_t k = 0; k < n; ++k)
+                    if (!done[k] && (v == kNone || dist[k] < dist[v]))
+                        v = k;
+                if (v == kNone || dist[v] >= 1e30)
+                    break;
+                done[v] = 1;
+                for (const size_t w : nb[v])
+                {
+                    const V3 e = sub3(u0[v], u0[w]);
+                    dist[w] = std::min(dist[w], dist[v] + std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]));
+                }
+            }
+            std::vector<V3> posed(a.pos.size());
+            for (size_t i = 0; i < a.pos.size(); ++i)
+            {
+                const double t = std::clamp((0.09 - dist[i0[i]]) / 0.03, 0.0, 1.0), w = t * t * (3.0 - 2.0 * t);
+                const V3 &p3 = u3[m[i0[i]]];
+                for (int k = 0; k < 3; ++k)
+                    posed[i][static_cast<size_t>(k)] = p3[static_cast<size_t>(k)] + w * (s.pos[i][static_cast<size_t>(k)] - p3[static_cast<size_t>(k)]);
+            }
+            return transferHand(hers, herBones, geneOpenIn, posed, handBone);
         }
 
         // ---- skin: a TIM3's palette (+16: picture header; total, CLUT bytes, image bytes, header size; the CLUT after
@@ -676,7 +831,13 @@ namespace kamite::olivia_player
                 if (open && spread && spreadHand(made.nodes.back().mdb, herHead->mdb, open->mdb, spread->mdb, side[0] == 'R' ? 10 : 16))
                     ++out.spreadHands;
             }
-            take(*handOf(side, in.hand3), s3, herBase);
+            take(*handOf(side, in.hand3 == 1 ? 1 : 0), s3, herBase);
+            if (in.hand3 == 2)
+            {
+                const Node *open = find(gene, std::string(side) + "_00"), *spread = find(gene, s2), *point = find(gene, s3);
+                if (open && spread && point && lHand(made.nodes.back().mdb, herHead->mdb, open->mdb, spread->mdb, point->mdb, side[0] == 'R' ? 10 : 16))
+                    ++out.lHands;
+            }
         }
         for (const char *name : {"GH_00", "GHA_00"})
         {
@@ -710,6 +871,20 @@ namespace kamite::olivia_player
             if (entryIs(pl[i], "MOT"))
                 if (const int n = editMotion(pl[i].bytes, edit))
                     ++out.motions, out.channels += n;
+        // Her taunts: made on her skeleton (no edit), each with its SEQ, where Gene's two are.
+        constexpr size_t kTaunts[2] = {139, 551};
+        for (int k = 0; k < 2; ++k)
+        {
+            const size_t e = kTaunts[k];
+            const auto &mot = in.tauntMot[k], &seq = in.tauntSeq[k];
+            if (e + 1 < pl.size() && entryIs(pl[e], "MOT") && entryIs(pl[e + 1], "SEQ") && mot.size() > 8 &&
+                std::memcmp(mot.data(), "mtb3", 4) == 0 && seq.size() >= 0x20 && std::memcmp(seq.data(), "SEQ", 4) == 0)
+            {
+                pl[e].bytes = mot;
+                pl[e + 1].bytes = seq;
+                ++out.taunts;
+            }
+        }
 
         pl[0].bytes = writeTm3(texs);
         pl[1].bytes = writeScr(made);

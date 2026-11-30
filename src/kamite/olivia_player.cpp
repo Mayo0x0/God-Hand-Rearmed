@@ -7,6 +7,7 @@
 #include "kamite/game_layout.h"
 #include "kamite/log.h"
 #include "kamite/olivia_player_build.h"
+#include "kamite/paths.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -15,6 +16,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 namespace kamite::olivia_player
@@ -30,9 +33,19 @@ namespace kamite::olivia_player
         constexpr const char *kCoats[] = {"pl/pl01.dat", "pl/pl06.dat", "pl/pl08.dat", "pl/pl0a.dat", "pl/pl12.dat"};
 
         // K's picks (Nov 19): the skin's warmth toward cutscene Olivia's (0..1: medium; all the way also reddens her eyes,
-        // which share the face sheet's palette), a spread palm made from her open hand for Gene's 02, her fist for 03.
+        // which share the face sheet's palette), a spread palm made from her open hand for Gene's 02; for 03 an L made
+        // from it (K, Nov 30: her taunts; was her fist).
         constexpr float kSkin = 0.65f;
-        constexpr int kHand2 = 2, kHand3 = 1;
+        constexpr int kHand2 = 2, kHand3 = 2;
+        // Her taunts (K, Nov 30; Mixamo, tools/models/olivia_taunt.py): in place of Gene's pl00 139 and 551.
+        constexpr const char *kTaunts[2] = {"threatening", "loser"};
+
+        bool readFile(const std::filesystem::path &path, std::vector<uint8_t> &out)
+        {
+            std::ifstream f(path, std::ios::binary);
+            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            return !out.empty();
+        }
 
         std::string lower(const char *s)
         {
@@ -113,6 +126,12 @@ namespace kamite::olivia_player
         in.skin = kSkin;
         in.hand2 = kHand2;
         in.hand3 = kHand3;
+        for (int k = 0; k < 2; ++k)
+        {
+            const auto dir = kamite::paths::resources() / "olivia";
+            if (!readFile(dir / (std::string(kTaunts[k]) + ".mot"), in.tauntMot[k]) || !readFile(dir / (std::string(kTaunts[k]) + ".seq"), in.tauntSeq[k]))
+                in.tauntMot[k].clear(), in.tauntSeq[k].clear();
+        }
         if (!readDisc("pl/pl00.dat", in.pl00) || !readDisc("em/ema0.dat", in.ema0) ||
             (in.costume == Costume::Bunny && !readDisc("el/elf4.dat", in.elf4)))
         {
@@ -150,7 +169,7 @@ namespace kamite::olivia_player
                                                    << " nodes, " << built.body.size() << " bytes, textures " << built.textureBytes / 1024u
                                                    << " KB; her height / Gene's " << built.ratio << ", hips " << built.hipDy << " m, ankles "
                                                    << built.ankleDy << " m; " << built.channels << " channels in " << built.motions
-                                                   << " motions; " << built.skinColours << " skin colours; " << built.spreadHands << " spread hands; " << bodies << " body and "
+                                                   << " motions; " << built.skinColours << " skin colours; " << built.spreadHands << " spread hands; " << built.lHands << " L hands; " << built.taunts << " of 2 taunts; " << bodies << " body and "
                                                    << coats << " coat files; Money / Cash "
                                                    << ((in.costume == Costume::Bunny ? in.elf4Md : in.ema0Md).empty() ? "off (no rebuilt body)" : "on") << "; " << ms << " ms)");
     }
