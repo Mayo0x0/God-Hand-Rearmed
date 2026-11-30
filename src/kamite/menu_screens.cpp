@@ -2561,10 +2561,10 @@ namespace kamite::menu_screens
         constexpr int kJbDisc[4] = {40, 39, 38, 37};                                     // CDs A..D
         constexpr int kJbL1 = 54, kJbR1 = 55, kJbReturnLit = 2;
         constexpr int kJbBar[2] = {4, 3}; // the cursor's bar, left / right column (drawn in the cursor's column only)
-        // RETURN's plate is the screen's art; only its lit plate (entry 2) is drawn, while it has the cursor. Unlit: its
-        // 4:3 place (K's 4:3 screenshot) through the transform song 5's number disc (entry 23; 16..46 x 344.5..367.5 at
-        // 4:3, K's F6) is drawn with this frame (4:3, stretched or the widescreen HUD's narrowing alike).
-        constexpr menu_mouse::Rect kJbReturn43{48.5f, 395.0f, 159.5f, 428.0f}, kJbMedal5At43{16.0f, 344.5f, 46.0f, 367.5f};
+        // RETURN's plate is the screen's art (drawn as is: 4:3 and stretched alike, not narrowed in widescreen; K Nov 30);
+        // only its lit plate (entry 2, as is too: hud_layout kAsIsEntries) is drawn, while it has the cursor. Unlit: its
+        // 4:3 place (K's 4:3 screenshot).
+        constexpr menu_mouse::Rect kJbReturn43{48.5f, 395.0f, 159.5f, 428.0f};
         constexpr uint64_t kJbUp = 1ull << 24, kJbDown = 1ull << 25, kJbOther = 1ull << 26; // other: the other column
         constexpr uint64_t kJbPrev = 1ull << 36, kJbNext = 1ull << 40;                       // the CD: L1 / R1
         constexpr int kJbTargetReturn = 12;
@@ -2573,13 +2573,13 @@ namespace kamite::menu_screens
         int g_jbCdTarget = -1; // a clicked CD
 
         // One step of the jukebox's own input this frame (its sound is the game's): a d-pad / CD bit, or OK alone.
-        void jbPress(uint64_t repBits, bool ok)
+        void jbPress(uint64_t repBits, bool ok, bool cancel = false)
         {
             uint64_t rep, trg;
             std::memcpy(&rep, at(kRep), sizeof(rep));
             std::memcpy(&trg, at(kTrg), sizeof(trg));
-            if (ok)
-                trg = kCmdOk, rep = 0u;
+            if (ok || cancel)
+                trg = ok ? kCmdOk : kCmdOk << 1, rep = 0u;
             else
             {
                 rep = (rep & ~(kJbUp | kJbDown | kJbOther | (1ull << 27) | kJbPrev | kJbNext)) | repBits;
@@ -2663,13 +2663,8 @@ namespace kamite::menu_screens
             menu_mouse::Rect r;
             if (jbDrawn(entry(kJbReturnLit), r))
                 rects[n] = r, what[n++] = kJbTargetReturn;
-            else if (menu_mouse::Rect m; jbDrawn(entry(kJbMedal[5]), m))
-            {
-                const menu_mouse::Rect &a = kJbMedal5At43, &b = kJbReturn43;
-                const float kx = (m.x1 - m.x0) / (a.x1 - a.x0), ky = (m.y1 - m.y0) / (a.y1 - a.y0);
-                rects[n] = {m.x0 + (b.x0 - a.x0) * kx, m.y0 + (b.y0 - a.y0) * ky, m.x0 + (b.x1 - a.x0) * kx, m.y0 + (b.y1 - a.y0) * ky};
-                what[n++] = kJbTargetReturn;
-            }
+            else
+                rects[n] = kJbReturn43, what[n++] = kJbTargetReturn;
             for (int d = 0; d < 4; ++d) // a CD the game won't select is no item (its click does nothing)
                 if (rd32(self + kJbSlots + 4u * static_cast<uint32_t>(d)) != 0u && jbDrawn(entry(kJbDisc[d]), r))
                     rects[n] = r, what[n++] = 20 + d;
@@ -2716,7 +2711,12 @@ namespace kamite::menu_screens
                         jbPress(0u, true); // leaves
                     return;
                 }
-                jbPress(kJbUp, false); // the CD row: up is RETURN; the list: up off the column's top
+                // The CD row: up is RETURN; the list: the game's cancel (straight to RETURN, K Nov 30: walking up the
+                // column first showed every song on the way).
+                if (mode == 1u)
+                    jbPress(0u, false, true);
+                else
+                    jbPress(kJbUp, false);
                 return;
             }
             if (g_jbTarget < 0)

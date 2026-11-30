@@ -239,22 +239,23 @@ namespace kamite::hud
                    read32(rdram, 0x007995CCu) == 0x26040010u;                                       // a0 = this + 0x10
         }
 
-        // The dog race's gold number (K Nov 29: in widescreen the number sat left of its box): the box and the word GOLD
-        // are in the screen's backdrop (the full-screen quad its draw puts down first), drawn as is (stretched across a
-        // wide picture); narrowed about the middle, the number left them. Drawn as is too, it keeps its 4:3 place in the
-        // box (stretched like the word GOLD). Two screens draw it (K's F6 dumps, Nov 29 / 30): the pick and bet
-        // (func_001ECC48: backdrop ra 0x1ECDEC, layout from 0x1ECE0C, entry 37) and the results (func_001EDFD8:
-        // backdrop ra 0x1EE17C, layout from 0x1EE19C, entry 20; K Nov 30: still left of its box there).
-        struct DogRaceGold
+        // Layout entries drawn as is, in their 4:3 place on art that is (stretched across a wide picture; narrowed about
+        // the middle they left it). The dog race's gold number (K Nov 29: in widescreen it sat left of its box): the box
+        // and the word GOLD are in the screen's backdrop (the full-screen quad its draw puts down first). Two screens
+        // draw it (K's F6 dumps, Nov 29 / 30): the pick and bet (func_001ECC48: backdrop ra 0x1ECDEC, layout from
+        // 0x1ECE0C, entry 37) and the results (func_001EDFD8: backdrop ra 0x1EE17C, layout from 0x1EE19C, entry 20). The
+        // jukebox's lit RETURN (layout from 0x1F5EE4, entry 2; K Nov 30: at 16:9 it sat right of, and narrower than,
+        // the plate in the screen's art).
+        struct AsIsEntry
         {
             uint32_t transReturn, entry;
         };
-        constexpr DogRaceGold kDogRaceGold[] = {{0x001ECE0Cu, 37u}, {0x001EE19Cu, 20u}};
-        bool dogRaceGold(const uint8_t *rdram, uint32_t caller, uint32_t layout, uint32_t entry)
+        constexpr AsIsEntry kAsIsEntries[] = {{0x001ECE0Cu, 37u}, {0x001EE19Cu, 20u}, {0x001F5EE4u, 2u}};
+        bool asIsEntry(const uint8_t *rdram, uint32_t caller, uint32_t layout, uint32_t entry)
         {
             if (layout < 0x100000u)
                 return false;
-            for (const DogRaceGold &g : kDogRaceGold)
+            for (const AsIsEntry &g : kAsIsEntries)
             {
                 if (caller != g.transReturn)
                     continue;
@@ -526,7 +527,7 @@ namespace kamite::hud
                 }
                 return;
             }
-            if (g_inIdTrans && g_wide && dogRaceGold(rdram, g_idCaller, g_curLayout, g_entry))
+            if (g_inIdTrans && g_wide && asIsEntry(rdram, g_idCaller, g_curLayout, g_entry))
             {
                 dumpPrim(tag, caller, x0, x1, y0, y1, "backdrop", none);
                 drawnAt(x0, x1, y0, y1);
