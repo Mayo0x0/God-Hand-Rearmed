@@ -52,7 +52,7 @@ namespace kamite::menu_mouse
     Rect fromPicture(const uint8_t *rdram, float x0, float y0, float x1, float y1);
 
     // Drawn entries' extents, for menus whose items are where the game draws them (game thread): watch(entries) names
-    // up to 24 cIDBaseEnts each frame; hud_layout reports each 2D draw of them (onDraw, screen units); drawn(entry)
+    // up to 40 cIDBaseEnts each frame; hud_layout reports each 2D draw of them (onDraw, screen units); drawn(entry)
     // gives the extent of the last frame it was drawn in, relative to its draw position (+0x50 / +0x54). False until
     // it has been drawn; with now, false too unless it was drawn since the last two watch() calls (it is on screen: an
     // entry's no-draw flag is no guide, some drawn entries carry it).

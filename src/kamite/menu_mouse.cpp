@@ -41,7 +41,7 @@ namespace kamite::menu_mouse
             uint32_t lastCall = 0u;  // the watch() call its last drawn extent was taken at
         };
         uint32_t g_watchCalls = 0u;
-        constexpr int kWatchMax = 24;
+        constexpr int kWatchMax = 40; // the jukebox watches 33 (Nov 30)
         Watched g_watched[kWatchMax];
         int g_watchCount = 0;
 
