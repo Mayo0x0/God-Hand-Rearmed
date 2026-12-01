@@ -653,7 +653,8 @@ namespace kamite::coop
         // hud_layout scales both bars and puts P2's to the right of P1's (barLayout below).
         bool g_barPass2 = false;
         uint32_t g_bars = 0;                   // second-bar passes, for the log
-        uint32_t g_p1Shown = 0, g_p2Shown = 0; // the hp each bar read (+0x94) after its pass, for the log
+        uint32_t g_p1Shown = 0, g_p2Shown = 0;
+        int g_p1Lv = 0, g_p2Lv = 0; // the hp each bar read (+0x94) after its pass, for the log
         constexpr uint32_t kPlBarMove = 0x142060u;
         constexpr uint32_t kPlBarTrans = 0x1430E8u;
         constexpr uint32_t kBarStateFrom = 0x80u, kBarStateSize = 0x200u;
@@ -702,6 +703,8 @@ namespace kamite::coop
             g_p2Shown = rd32(bar + 0x94u); // the hp P2's bar read (move: sw v0,0x94 after getVital)
             swapBarState(bar);
             g_p1Shown = rd32(bar + 0x94u);
+            g_p1Lv = rd16s(bar + 0x17Cu); // the level each bar shows (move: lhu +0x17C vs getGameLevel - 1)
+            g_p2Lv = static_cast<int16_t>(g_p2Bar[0x17C - kBarStateFrom] | g_p2Bar[0x17D - kBarStateFrom] << 8);
             wr32(kPlayerObj, player);
             setLive(was);
         }
@@ -851,7 +854,7 @@ namespace kamite::coop
                                             << " gold live " << (coreData() ? int(rd32(coreData() + 0x20u)) : -1) << " other "
                                             << [] { int32_t g; std::memcpy(&g, g_p2Data + 0x20u, 4); return g; }() << " live p" << g_live << " orbs rec " << orbs(coreData() ? rd32(kCoreSave) + 0xA8u : 0u, nullptr)
                                             << " other " << orbs(0u, g_p2Data + 0xA8u)
-                                            << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown
+                                            << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown << " lv pts " << rd16s(coreData() + 0x1Cu) << " bar lv p1 " << g_p1Lv << " p2 " << g_p2Lv
                                             << " bar ext " << g_ext[0] << ".." << g_ext[1] << " x " << g_ext[2] << ".." << g_ext[3]);
             }
             g_enemies = g_onP2 = 0; // P2 moves once a frame: the counts are per frame
@@ -1073,6 +1076,18 @@ namespace kamite::coop
             std::memcpy(&other, g_p2Data + 0x20u, 4);
             KM_INFO(Game, "coop: test gold +" << goldAmount << ": record " << int32_t(rd32(coreData() + 0x20u))
                                                << ", other wallet " << other << ", live p" << g_live);
+        }
+        // KAMITE_COOP_TEST_LEVEL=frame:points: the level gauge's points (save +0x1C, shared) set at that frame.
+        static uint32_t levelFrame = 0;
+        static int levelPoints = 0;
+        if (g_frame == 1u)
+            if (const char *v = std::getenv("KAMITE_COOP_TEST_LEVEL"); v && *v)
+                std::sscanf(v, "%u:%d", &levelFrame, &levelPoints);
+        if (levelFrame && g_frame == levelFrame && coreData())
+        {
+            const int16_t pts = static_cast<int16_t>(levelPoints);
+            std::memcpy(g_ram + ((coreData() + 0x1Cu) & PS2_RAM_MASK), &pts, 2);
+            KM_INFO(Game, "coop: test level points " << pts);
         }
         if (!g_jumps.empty() && g_frame >= g_jumps.front().frame)
         {
