@@ -30,6 +30,7 @@
 //   func_00262AA8 0x263CF4 ... 0x267FC8 (9)  c.lt.s $f0,$f1: $f0 = the angle, $f1 = the level's lunge cone
 // The hooks run before the compare and scale the cone's register (every path after it loads both registers again).
 #include "kamite/coop.h"
+#include "kamite/netplay.h"
 #include "kamite/camera.h"
 #include "kamite/hitbox_overlay.h"
 #include "kamite/camera_presets.h"
@@ -87,8 +88,10 @@ namespace kamite
         std::atomic<float> g_dolly{1.0f};        // our distance / the game's
         std::atomic<bool> g_battle{false};       // +0x51C > 0
 
-        float fovFactor() { return g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
-        float fightFactor() { return g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
+        // Online (netplay) the game's camera is part of the game (coop.cpp drawBegin): the same on both machines, so this
+        // machine's field of view is not applied (at 100% the distance and tilt settings do nothing either).
+        float fovFactor() { return netplay::localPlayer() ? 1.0f : g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
+        float fightFactor() { return netplay::localPlayer() ? 1.0f : g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
 
         uint32_t cameraAt(R5900Context *ctx, uint32_t offset) { return (GPR_U32(ctx, 17) + offset) & PS2_RAM_MASK; }
 
@@ -950,7 +953,7 @@ namespace kamite
 
         uint32_t idlePlayer(const uint8_t *rdram)
         {
-            if (!g_steadyIdle.load(std::memory_order_relaxed))
+            if (!g_steadyIdle.load(std::memory_order_relaxed) || netplay::localPlayer()) // online: see fovFactor
                 return 0;
             uint32_t player;
             std::memcpy(&player, rdram + kPlayerPointer, sizeof(player));

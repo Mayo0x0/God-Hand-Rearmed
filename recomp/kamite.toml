@@ -66,6 +66,14 @@ flag = "coop"
 address = "0x00139004"
 hook = "km_coop_camera_end"
 flag = "coop"
+[[patches.hooks]] # cGame_gameLoop, before Trans (the frame's drawing): online, each machine's own view
+address = "0x002A6794"
+hook = "km_coop_draw_begin"
+flag = "coop"
+[[patches.hooks]] # cGame_gameLoop, after Trans: the game's camera back
+address = "0x002A67A0"
+hook = "km_coop_draw_end"
+flag = "coop"
 [[patches.hooks]] # cCockPlBar trans, after its region end (0x143464), s4 = the bar: player 2's bar
 address = "0x00143468"
 hook = "km_coop_plbar"

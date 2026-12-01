@@ -321,11 +321,18 @@ namespace kamite::coop
             return a;
         }
 
-        void cameraBegin(uint8_t *, R5900Context *, PS2Runtime *)
+        bool g_viewPass = false;   // drawBegin is running the camera's update for this machine's view
+        uint32_t g_camManager = 0; // cCamManager_update's $a0
+
+        void cameraBegin(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            if (g_viewPass)
+                return;
+            g_camManager = GPR_U32(ctx, 4);
             g_camPos = 0;
             const uint32_t p1 = rd32(kPlayerObj);
-            if (!g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped || g_retargeted || g_leads)
+            // Online the game's camera is P1's, as in single player, on both machines (drawBegin: each machine's view).
+            if (!g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped || g_retargeted || g_leads || netplay::localPlayer())
             {
                 g_zoomOut.store(1.0f, std::memory_order_relaxed);
                 g_pitchOut = 0.0f;
@@ -343,11 +350,9 @@ namespace kamite::coop
             g_zoom += (want - g_zoom) * 0.1f; // the camera's own easing rate (its fov eases by 0.1 a frame)
             g_zoomOut.store(g_zoom, std::memory_order_relaxed);
             std::memcpy(g_camSaved, g_ram + (a & PS2_RAM_MASK), 16);
-            // The camera on P2 instead: on player 2's machine online (netplay), or KAMITE_COOP_TEST_VIEW=p2 (test).
-            static const bool viewP2 = netplay::localPlayer() == 2 || [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
             for (uint32_t i = 0; i < 3u; ++i)
             {
-                const float m = viewP2 ? rdf(b + 4u * i) : (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
+                const float m = (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
                 std::memcpy(g_ram + ((a + 4u * i) & PS2_RAM_MASK), &m, 4);
             }
             // Side view, after the camera's update (cameraEnd): its eye turned about its look point so that it looks
@@ -364,6 +369,8 @@ namespace kamite::coop
 
         void cameraEnd(uint8_t *, R5900Context *, PS2Runtime *)
         {
+            if (g_viewPass)
+                return;
             if (!g_camPos)
                 return;
             std::memcpy(g_ram + (g_camPos & PS2_RAM_MASK), g_camSaved, 16);
@@ -394,6 +401,99 @@ namespace kamite::coop
             std::memcpy(g_ram + ((eye + 8u) & PS2_RAM_MASK), &ez, 4);
             g_eyeTurned = true;
             g_camPos = 0;
+        }
+
+        // ---- Online: each machine's own view ---------------------------------------------------------------------------
+        // The camera's update also picks the area camera (cAreaCamManager_selectArea) and the game reads its state (a door
+        // scene ran on one machine only while each machine's camera followed its own player). So the game's camera is the
+        // same on both machines: P1's, updated in Move as in single player. Only for the frame's drawing (Trans) player 2's
+        // machine puts in a camera of its own, updated from its last frame's with P2 as the player, and after the drawing
+        // the game's camera is back. Both machines put the game's camera back after Trans, so what Trans writes into it
+        // is lost on both alike. KAMITE_COOP_TEST_VIEW=p2: the view without netplay (test).
+        // Written by cCamManager_update (a RAM diff around it, 3000 frames): the manager 0x463050..0x463BF0 (its flags
+        // +0x1028 read with it) and the camera 0x5CAEB0..0x5CAFE0; the rest were the stack and a few words other threads
+        // write.
+        constexpr uint32_t kCamUpdate = 0x138FC8u;
+        constexpr uint32_t kCamRanges[][2] = {{0x463050u, 0x464080u}, {0x5CAEB0u, 0x5CAFE0u}};
+        constexpr uint32_t kCamBytes = (0x464080u - 0x463050u) + (0x5CAFE0u - 0x5CAEB0u);
+        constexpr uint32_t kCamFlags = 0x463050u + 0x1028u; // cCamManager +0x1028 (isCk_CamClass)
+        constexpr uint32_t kCamLook = kPlCamera + 0x200u;
+        uint8_t g_gameCam[kCamBytes], g_viewCam[kCamBytes];
+        bool g_drawSwap = false, g_viewValid = false;
+
+        void camSave(uint8_t *to)
+        {
+            for (const auto &r : kCamRanges)
+            {
+                std::memcpy(to, g_ram + r[0], r[1] - r[0]);
+                to += r[1] - r[0];
+            }
+        }
+        void camLoad(const uint8_t *from)
+        {
+            for (const auto &r : kCamRanges)
+            {
+                std::memcpy(g_ram + r[0], from, r[1] - r[0]);
+                from += r[1] - r[0];
+            }
+        }
+        bool ownView()
+        {
+            static const bool test = [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
+            return netplay::localPlayer() == 2 || test;
+        }
+
+        void drawBegin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const bool view = ownView();
+            if (!view && !netplay::localPlayer())
+                return;
+            camSave(g_gameCam);
+            g_drawSwap = true;
+            static uint32_t lastFlags = ~0u, lastCam = ~0u;
+            if (rd32(kCamFlags) != lastFlags || rd32(0x5CAFF0u) != lastCam)
+            {
+                lastFlags = rd32(kCamFlags);
+                lastCam = rd32(0x5CAFF0u);
+                KM_INFO(Game, "coop: camera flags 0x" << std::hex << lastFlags << ", camera 0x" << lastCam << ", manager 0x" << g_camManager);
+            }
+            const uint32_t p1 = rd32(kPlayerObj);
+            // Not while the game's camera is not updated (flags +0x1028 bit 4: cCamManager_update skips cCamera_move; seen
+            // 0x1 = the player camera 0x463050, 0x40 = the camera at 0x463970, 0x4 = the one at 0x463580), not without
+            // P2, and not across a cut (the game's look point jumped): the view starts again from the game's camera.
+            static float lastLook[3] = {};
+            float look[3];
+            std::memcpy(look, g_ram + kCamLook, 12);
+            const float jx = look[0] - lastLook[0], jy = look[1] - lastLook[1], jz = look[2] - lastLook[2];
+            std::memcpy(lastLook, look, 12);
+            if (!view || !g_camManager || (rd32(kCamFlags) & 4u) || !g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped ||
+                g_retargeted || g_leads || jx * jx + jy * jy + jz * jz > 4.0f * 4.0f)
+            {
+                g_viewValid = false;
+                return;
+            }
+            if (g_viewValid)
+                camLoad(g_viewCam);
+            // P2's position in P1's for the update, as the shared camera's midpoint (cameraBegin); swapping the player
+            // pointer (kPlayerObj) did not move it.
+            const uint32_t a = rd32(p1 + 0xF0u), b = rd32(g_p2 + 0xF0u);
+            uint8_t p1Pos[16];
+            std::memcpy(p1Pos, g_ram + (a & PS2_RAM_MASK), 16);
+            std::memcpy(g_ram + (a & PS2_RAM_MASK), g_ram + (b & PS2_RAM_MASK), 12);
+            g_viewPass = true;
+            callGuest(g_ram, ctx, runtime, kCamUpdate, {g_camManager});
+            g_viewPass = false;
+            std::memcpy(g_ram + (a & PS2_RAM_MASK), p1Pos, 16);
+            camSave(g_viewCam);
+            g_viewValid = true;
+        }
+
+        void drawEnd(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (!g_drawSwap)
+                return;
+            camLoad(g_gameCam);
+            g_drawSwap = false;
         }
 
         // Gene's move writes his hp into the save data every frame (func_00108AB0 0x10988C: cCoreSave_setVital, data +0x84;
@@ -1316,6 +1416,8 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_pad_rec", &padRecP2);
         ps2xRegisterHostHook("km_coop_camera_begin", &cameraBegin);
         ps2xRegisterHostHook("km_coop_camera_end", &cameraEnd);
+        ps2xRegisterHostHook("km_coop_draw_begin", &drawBegin);
+        ps2xRegisterHostHook("km_coop_draw_end", &drawEnd);
         ps2xRegisterHostHook("km_coop_plbar", &secondBar);
         ps2xRegisterHostHook("km_coop_add_gold", &addGoldBoth);
         ps2xRegisterHostHook("km_coop_money", &secondMoney);
