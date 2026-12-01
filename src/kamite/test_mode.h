@@ -7,6 +7,7 @@
 // --test). For measuring the game at 30 and at 60 FPS instead of counting frames by eye: claude/test-mode.md.
 
 #include "ps2_runtime.h"
+#include "ps2x/iop/iop_pad.h"
 
 #include <filesystem>
 #include <string>
@@ -24,6 +25,8 @@ namespace kamite::test_mode
     // The boot's "settings:" lines (GHR.ini's, the case's, the replay's pins), kept for a replay's <case>.<rate>.settings.txt:
     // tools/fps60/replay_verdict.py prints every GHR.ini setting that differs from the reference batch's.
     void keepBootSettings(const std::vector<std::string> &notes);
+    // A pad as the 32-byte DS2 status the recordings keep (bytes 2..19: buttons active low, sticks, pressures).
+    void padStatus(const ps2x::iop::PadInputState &state, uint8_t *status);
     // From the main-loop hook (frame_patches.cpp frameStart), once a game frame.
     void onFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     // After the run: the test could not be carried out (the state did not load, a file could not be written).

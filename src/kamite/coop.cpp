@@ -9,6 +9,8 @@
 //   GameWork+0x00 and +0x7C are swapped and playerObj points at P2, so the unchanged game code runs P2 as "the player"
 //   with pad 2. Enemies still target P1 (playerObj outside P2's move).
 #include "kamite/coop.h"
+#include "kamite/netplay.h"
+#include "runtime/ps2_save_state.h"
 
 #include "kamite/debug_tools.h"
 #include "kamite/paths.h"
@@ -341,8 +343,8 @@ namespace kamite::coop
             g_zoom += (want - g_zoom) * 0.1f; // the camera's own easing rate (its fov eases by 0.1 a frame)
             g_zoomOut.store(g_zoom, std::memory_order_relaxed);
             std::memcpy(g_camSaved, g_ram + (a & PS2_RAM_MASK), 16);
-            // KAMITE_COOP_TEST_VIEW=p2 (test only): the camera on P2 instead, as a second machine online would show it.
-            static const bool viewP2 = [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
+            // The camera on P2 instead: on player 2's machine online (netplay), or KAMITE_COOP_TEST_VIEW=p2 (test).
+            static const bool viewP2 = netplay::localPlayer() == 2 || [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
             for (uint32_t i = 0; i < 3u; ++i)
             {
                 const float m = viewP2 ? rdf(b + 4u * i) : (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
@@ -460,7 +462,7 @@ namespace kamite::coop
         // saves keep P1's only.
         void saveP2Data()
         {
-            if (!g_p2DataReady || g_live != 1)
+            if (!g_p2DataReady || g_live != 1 || netplay::localPlayer() == 2) // online, P2's data is the host's to keep
                 return;
             std::ofstream out(p2DataPath(), std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char *>(g_p2Data), kDataEnd);
@@ -1269,9 +1271,45 @@ namespace kamite::coop
         }
     }
 
+    uint32_t player2Object() { return g_p2; }
+
+    namespace
+    {
+        // Co-op's own state between frames, in save states ("kamite.coop"): a state loaded on another machine (netplay)
+        // or later goes on with the same player 2, his data and the camera mode. Not kept: the per-frame swaps (never
+        // open between frames), the HUD's measurements, the log counters.
+        template <class Ar>
+        void coopState(Ar &ar)
+        {
+            uint32_t version = 1u;
+            ar.raw(&version, 4);
+            if (version != 1u)
+                throw ps2x::state::Error("kamite.coop: unknown version");
+            const auto pod = [&ar](auto &v) { ar.raw(&v, sizeof(v)); };
+            pod(g_wantP2), pod(g_p2Rec), pod(g_p2), pod(g_p2BarOf), pod(g_p2Bar), pod(g_leads), pod(g_leadP1);
+            pod(g_leadMoves), pod(g_leadPhase), pod(g_moves), pod(g_zoom), pod(g_camMode), pod(g_lineX), pod(g_lineZ);
+            pod(g_sideYaw), pod(g_sideInit), pod(g_eyeSaved), pod(g_eyeTurned), pod(g_pitchOut), pod(g_p2Data);
+            pod(g_p2DataReady), pod(g_live), pod(g_menuP2), pod(g_wantMenu), pod(g_frame), pod(g_comboHeld);
+            pod(g_p1Moving), pod(g_liveBefore);
+            std::vector<uint32_t> targets;
+            for (const auto &e : g_target)
+                targets.insert(targets.end(), {e.first, e.second});
+            ps2x::state::fields(ar, targets);
+            if constexpr (Ar::kLoading)
+            {
+                g_target.clear();
+                for (size_t i = 0; i + 1u < targets.size(); i += 2u)
+                    g_target[targets[i]] = targets[i + 1u];
+                g_zoomOut.store(g_zoom, std::memory_order_relaxed);
+            }
+        }
+    }
+
     void install(PS2Runtime &runtime)
     {
         g_ram = runtime.memory().getRDRAM();
+        ps2x::savestate::registerExtension(
+            "kamite.coop", [](ps2x::state::Writer &out) { coopState(out); }, [](ps2x::state::Reader &in) { coopState(in); });
         ps2xRegisterHostHook("km_coop_spawn", &spawnP2);
         ps2xRegisterHostHook("km_coop_before_move", &beforeMove);
         ps2xRegisterHostHook("km_coop_after_move", &afterMove);

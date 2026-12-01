@@ -1,0 +1,673 @@
+// Online co-op in lockstep (netplay.h). Both machines run the same game from the same save state and hand the game the
+// same pads on the same frames, so they stay the same without sending anything else; every 30 frames each sends a
+// digest of the game's state to the other, which logs the first frame they differ ("DESYNC").
+//
+// Why this can work here: the game reads its pads through scePadRead (0x397D20) and its disc synchronously, the random
+// numbers come from one twister in RAM (0x754250, index 0x3C3D08) that is in the state, and the camera feeds no game
+// decision (games/god-hand/NOTES.md "Online": the same run with the camera on player 2 kept every position, hp and
+// motion). What would not: settings read at boot that change the game (the host's are taken), the Modern controls
+// (their camera turns Gene from the host side: off), EnemiesFollowView (the enemies' cones follow this machine's
+// picture: off), the mouse in menus, F-key states and the F2 menu's gameplay switches (not blocked: do not use them).
+//
+// Wire: TCP, messages [u32 type][u32 size][payload], little-endian.
+
+#include "kamite/netplay.h"
+#include "kamite/coop.h"
+#include "kamite/log.h"
+#include "kamite/test_mode.h"
+#include "runtime/ps2_save_state.h"
+
+// After the runtime's headers: windows.h defines EXCEPTION_BREAKPOINT and the like, which ps2_runtime.h has as names.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "Ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace kamite::netplay
+{
+    namespace
+    {
+        namespace fs = std::filesystem;
+#if defined(_WIN32)
+        using Sock = SOCKET;
+        constexpr Sock kNoSock = INVALID_SOCKET;
+        void closeSock(Sock s) { closesocket(s); }
+#else
+        using Sock = int;
+        constexpr Sock kNoSock = -1;
+        void closeSock(Sock s) { close(s); }
+#endif
+        enum : uint32_t
+        {
+            kSettings = 1, // host -> join, at connect: "NAME=value" or "NAME" (unset) lines
+            kReady = 2,    // join -> host: the game loop runs, send the state
+            kState = 3,    // host -> join: u32 size, the state file, u32 size, memory card 1 (0: none)
+            kInput = 4,    // u32 frame, 18 status bytes: this machine's pad for that frame
+            kHash = 5      // u32 frame, u64 digest
+        };
+        constexpr uint32_t kBytes = 18u; // scePadRead's status bytes 2..19: buttons, sticks, pressures
+        using Pad = std::array<uint8_t, kBytes>;
+        constexpr uint16_t kDefaultPort = 7700u;
+        constexpr uint32_t kHashEvery = 30u;
+
+        // GHR.ini settings (as their variables) that change what the game does: the host's go to player 2.
+        constexpr const char *kSynced[] = {
+            "KAMITE_FPS60",           "KAMITE_L3_DASH",          "KAMITE_ROULETTE_TIMER",     "KAMITE_UNLOCK_HARD",
+            "KAMITE_ROULETTE_NO_ORBS", "KAMITE_ROULETTE_CYCLE",  "KAMITE_ROULETTE_INVERT",    "KAMITE_LIFT_CHAIRS",
+            "KAMITE_TENSION_PLACABLE", "KAMITE_OFF_THE_CUFF",    "KAMITE_BALL_BUSTER_WOMEN",  "KAMITE_CHARACTER",
+            "KAMITE_COSTUME",         "KAMITE_MOD_ORDER",        "KAMITE_MODS_DISABLED",      "KAMITE_STYLE_SWITCHING",
+            "KAMITE_BUCK_BREAKER",    "KAMITE_NPC_POSES",        "KAMITE_SPRINT_TRAVERSAL",   "KAMITE_MENU_BUTTONS",
+            "KAMITE_MASH_ASSIST",     "KAMITE_MONEY",            "KAMITE_CASH"};
+        // On both machines: co-op, the controls whose host side is not in the state off, the enemies' view off.
+        constexpr const char *kForced[][2] = {{"KAMITE_COOP", "1"},
+                                              {"KAMITE_CONTROL_STYLE", "classic"},
+                                              {"KAMITE_KBM_CONTROL_STYLE", "classic"},
+                                              {"KAMITE_PAD_STRAFING_TIGER", "0"},
+                                              {"KAMITE_STRAFING_TIGER", "0"},
+                                              {"KAMITE_ENEMY_VIEW", "0"}};
+
+        int g_role = 0; // 1 host, 2 join
+        fs::path g_dir; // <exe>/netplay: the state files
+        Sock g_sock = kNoSock;
+        std::mutex g_sendMutex;
+
+        std::mutex g_mutex; // everything the receive thread fills
+        std::condition_variable g_cv;
+        bool g_closed = false, g_ready = false;
+        std::string g_state; // join: the host's kState payload
+        std::map<uint32_t, Pad> g_remote;
+        std::map<uint32_t, uint64_t> g_remoteHash;
+
+        std::mutex g_padMutex;
+        Pad g_local{}; // this machine's pad, last poll (IOP thread)
+
+        enum class Phase
+        {
+            Off,
+            Waiting, // host: for player 2's ready; join: for the state
+            Saving,
+            Loading,
+            Running,
+            Over
+        };
+        Phase g_phase = Phase::Off;
+        uint32_t g_frame = 0, g_count = 0, g_delay = 3;
+        uint32_t g_saves = 0, g_loads = 0, g_boot = 0;
+        bool g_sentReady = false, g_desync = false;
+        std::map<uint32_t, Pad> g_mine;
+        std::map<uint32_t, uint64_t> g_localHash;
+        Pad g_now[2]{};      // the frame's pads: [0] player 1, [1] player 2
+        bool g_inject = false;
+
+        Pad neutral()
+        {
+            Pad p{};
+            p[0] = p[1] = 0xFFu;                 // buttons, active low
+            p[2] = p[3] = p[4] = p[5] = 0x80u;   // sticks centred
+            return p;
+        }
+
+        void setEnv(const std::string &name, const char *value)
+        {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), value ? value : "");
+#else
+            if (value)
+                setenv(name.c_str(), value, 1);
+            else
+                unsetenv(name.c_str());
+#endif
+        }
+
+        bool sendAll(const void *data, size_t size)
+        {
+            const char *p = static_cast<const char *>(data);
+            while (size)
+            {
+                const int n = ::send(g_sock, p, static_cast<int>(std::min<size_t>(size, 1u << 20)), 0);
+                if (n <= 0)
+                    return false;
+                p += n;
+                size -= static_cast<size_t>(n);
+            }
+            return true;
+        }
+        bool recvAll(void *data, size_t size)
+        {
+            char *p = static_cast<char *>(data);
+            while (size)
+            {
+                const int n = ::recv(g_sock, p, static_cast<int>(std::min<size_t>(size, 1u << 20)), 0);
+                if (n <= 0)
+                    return false;
+                p += n;
+                size -= static_cast<size_t>(n);
+            }
+            return true;
+        }
+        void sendMsg(uint32_t type, const void *payload, uint32_t size)
+        {
+            std::lock_guard<std::mutex> lock(g_sendMutex);
+            const uint32_t head[2] = {type, size};
+            if (g_sock == kNoSock || !sendAll(head, 8u) || (size && !sendAll(payload, size)))
+            {
+                std::lock_guard<std::mutex> state(g_mutex);
+                g_closed = true;
+                g_cv.notify_all();
+            }
+        }
+        bool recvMsg(uint32_t &type, std::string &payload)
+        {
+            uint32_t head[2];
+            if (!recvAll(head, 8u) || head[1] > (256u << 20))
+                return false;
+            type = head[0];
+            payload.resize(head[1]);
+            return head[1] == 0u || recvAll(payload.data(), head[1]);
+        }
+
+        void receiveLoop()
+        {
+            uint32_t type = 0;
+            std::string payload;
+            while (recvMsg(type, payload))
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (type == kReady)
+                    g_ready = true;
+                else if (type == kState)
+                    g_state = std::move(payload);
+                else if (type == kInput && payload.size() == 4u + kBytes)
+                {
+                    uint32_t frame;
+                    std::memcpy(&frame, payload.data(), 4);
+                    std::memcpy(g_remote[frame].data(), payload.data() + 4, kBytes);
+                }
+                else if (type == kHash && payload.size() == 12u)
+                {
+                    uint32_t frame;
+                    uint64_t hash;
+                    std::memcpy(&frame, payload.data(), 4);
+                    std::memcpy(&hash, payload.data() + 4, 8);
+                    g_remoteHash[frame] = hash;
+                }
+                g_cv.notify_all();
+            }
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_closed = true;
+            g_cv.notify_all();
+        }
+
+        void noDelay(Sock s)
+        {
+            int one = 1;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&one), sizeof(one));
+        }
+
+        std::string settingsText()
+        {
+            std::string out;
+            for (const char *name : kSynced)
+            {
+                const char *v = std::getenv(name);
+                out += v ? std::string(name) + "=" + v + "\n" : std::string(name) + "\n";
+            }
+            return out;
+        }
+
+        // ---- the game's state digest -----------------------------------------------------------------------------
+        uint8_t *g_ram = nullptr;
+        uint32_t rd32(uint32_t a)
+        {
+            uint32_t v;
+            std::memcpy(&v, g_ram + (a & 0x1FFFFFFu), 4);
+            return v & 0x1FFFFFFFu;
+        }
+        bool inRam(uint32_t a, uint32_t size) { return a >= 0x100000u && a < 0x2000000u && size <= 0x2000000u - a; }
+        struct Digest
+        {
+            uint64_t h = 1469598103934665603ull;
+            void add(const void *data, size_t size)
+            {
+                const uint8_t *p = static_cast<const uint8_t *>(data);
+                for (size_t i = 0; i < size; ++i)
+                    h = (h ^ p[i]) * 1099511628211ull;
+            }
+            void ram(uint32_t a, uint32_t size)
+            {
+                if (inRam(a, size))
+                    add(g_ram + a, size);
+            }
+        };
+        // A character: position, mode / phase / step / arg (+0x2F4), hp (+0x54A).
+        void addObject(Digest &d, uint32_t obj)
+        {
+            if (!inRam(obj, 0x600u))
+                return;
+            d.ram(rd32(obj + 0xF0u), 12u);
+            d.ram(obj + 0x2F4u, 4u);
+            d.ram(obj + 0x54Au, 2u);
+        }
+        uint64_t digest(std::string *summary)
+        {
+            Digest d;
+            d.ram(0x3C3D08u, 4u);        // the twister's index
+            d.ram(0x754250u, 624u * 4u); // and its state
+            const uint32_t p1 = rd32(0x747A94u), p2 = coop::player2Object();
+            addObject(d, p1);
+            addObject(d, p2);
+            d.ram(rd32(0x569B70u), 0x288u); // the save record (gold, level, items, vital)
+            uint32_t slot = rd32(0x5864F0u + 0x500u), enemies = 0;
+            for (int guard = 0; guard < 64 && inRam(slot, 16u); ++guard)
+            {
+                const uint32_t em = rd32(slot + 8u);
+                slot = rd32(slot + 4u);
+                if (!inRam(em, 0x600u))
+                    continue;
+                uint16_t kind;
+                std::memcpy(&kind, g_ram + em + 0x2FEu, 2);
+                if (kind < 0x200u || kind >= 0x280u)
+                    continue;
+                addObject(d, em);
+                ++enemies;
+            }
+            if (summary)
+            {
+                const auto pos = [](uint32_t obj) {
+                    std::ostringstream s;
+                    const uint32_t v = inRam(obj, 0x600u) ? rd32(obj + 0xF0u) : 0u;
+                    if (!inRam(v, 12u))
+                        return std::string("-");
+                    float x, z;
+                    std::memcpy(&x, g_ram + v, 4);
+                    std::memcpy(&z, g_ram + v + 8u, 4);
+                    s.setf(std::ios::fixed);
+                    s.precision(2);
+                    s << "(" << x << ", " << z << ")";
+                    return s.str();
+                };
+                std::ostringstream s;
+                s << "p1 " << pos(p1) << " p2 " << pos(p2) << " enemies " << enemies;
+                *summary = s.str();
+            }
+            return d.h;
+        }
+
+        void compareHashes()
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            for (auto it = g_localHash.begin(); it != g_localHash.end();)
+            {
+                const auto other = g_remoteHash.find(it->first);
+                if (other == g_remoteHash.end())
+                {
+                    ++it;
+                    continue;
+                }
+                if (other->second != it->second && !g_desync)
+                {
+                    g_desync = true;
+                    KM_ERROR(Game, "netplay: DESYNC at frame " << it->first << ": this machine 0x" << std::hex << it->second
+                                                               << ", the other 0x" << other->second);
+                }
+                g_remoteHash.erase(other);
+                it = g_localHash.erase(it);
+            }
+        }
+
+        bool readFile(const fs::path &path, std::string &out)
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+                return false;
+            std::ostringstream s;
+            s << in.rdbuf();
+            out = s.str();
+            return true;
+        }
+        fs::path cardPath() { return PS2Runtime::getIoPaths().mcRoot.parent_path() / "Mcd001.ps2"; }
+
+        void startRunning()
+        {
+            g_frame = 0;
+            g_mine.clear();
+            g_localHash.clear();
+            for (uint32_t f = 0; f < g_delay; ++f)
+            {
+                g_mine[f] = neutral();
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_remote.emplace(f, neutral());
+            }
+            g_phase = Phase::Running;
+            KM_INFO(Game, "netplay: running, you are player " << g_role << ", input delay " << g_delay << " frames");
+        }
+
+        void lose(const char *why)
+        {
+            g_phase = Phase::Over;
+            g_inject = false;
+            KM_WARN(Game, "netplay: " << why << " at frame " << g_frame << "; this machine plays on alone");
+        }
+
+        void step()
+        {
+            Pad local;
+            {
+                std::lock_guard<std::mutex> lock(g_padMutex);
+                local = g_local;
+            }
+            const uint32_t ahead = g_frame + g_delay;
+            g_mine[ahead] = local;
+            uint8_t msg[4 + kBytes];
+            std::memcpy(msg, &ahead, 4);
+            std::memcpy(msg + 4, local.data(), kBytes);
+            sendMsg(kInput, msg, sizeof(msg));
+
+            Pad theirs;
+            {
+                std::unique_lock<std::mutex> lock(g_mutex);
+                auto waited = std::chrono::steady_clock::now();
+                while (!g_remote.count(g_frame) && !g_closed)
+                    if (g_cv.wait_for(lock, std::chrono::seconds(5)) == std::cv_status::timeout)
+                        KM_INFO(Game, "netplay: frame " << g_frame << ": waiting for player " << (g_role == 1 ? 2 : 1) << " ("
+                                                        << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - waited).count()
+                                                        << " s)");
+                if (!g_remote.count(g_frame))
+                {
+                    lock.unlock();
+                    lose("the connection is gone");
+                    return;
+                }
+                theirs = g_remote[g_frame];
+                g_remote.erase(g_remote.begin(), g_remote.find(g_frame));
+            }
+            const Pad mine = g_mine[g_frame];
+            g_mine.erase(g_mine.begin(), g_mine.find(g_frame));
+            g_now[0] = g_role == 1 ? mine : theirs;
+            g_now[1] = g_role == 1 ? theirs : mine;
+            g_inject = true;
+
+            if (g_frame % kHashEvery == 0u)
+            {
+                std::string summary;
+                const uint64_t h = digest(g_frame % 300u == 0u ? &summary : nullptr);
+                uint8_t hm[12];
+                std::memcpy(hm, &g_frame, 4);
+                std::memcpy(hm + 4, &h, 8);
+                sendMsg(kHash, hm, sizeof(hm));
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    g_localHash[g_frame] = h;
+                }
+                compareHashes();
+                if (!summary.empty())
+                    KM_INFO(Game, "netplay: frame " << g_frame << " digest 0x" << std::hex << h << std::dec << " " << summary
+                                                    << (g_desync ? " (desynced)" : ""));
+            }
+            ++g_frame;
+        }
+    }
+
+    void boot(const fs::path &exeDir)
+    {
+        const char *v = std::getenv("KAMITE_NET");
+        if (!v || !*v)
+            return;
+        const std::string spec(v);
+        std::string address;
+        uint16_t port = kDefaultPort;
+        if (spec.rfind("host", 0) == 0)
+        {
+            g_role = 1;
+            if (spec.size() > 5u)
+                port = static_cast<uint16_t>(std::strtoul(spec.c_str() + 5, nullptr, 10));
+        }
+        else if (spec.rfind("join:", 0) == 0)
+        {
+            g_role = 2;
+            address = spec.substr(5);
+            if (const size_t colon = address.rfind(':'); colon != std::string::npos && address.find(':') == colon)
+            {
+                port = static_cast<uint16_t>(std::strtoul(address.c_str() + colon + 1, nullptr, 10));
+                address.resize(colon);
+            }
+        }
+        else
+        {
+            KM_ERROR(Game, "netplay: KAMITE_NET=" << spec << ": use host[:port] or join:<address>[:port]");
+            return;
+        }
+        if (const char *d = std::getenv("KAMITE_NET_DELAY"); d && *d)
+            g_delay = std::max(1u, std::min(30u, static_cast<uint32_t>(std::strtoul(d, nullptr, 10))));
+        g_local = neutral();
+        g_dir = exeDir / "netplay";
+        std::error_code ec;
+        fs::create_directories(g_dir, ec);
+#if defined(_WIN32)
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+        if (g_role == 1)
+        {
+            const Sock listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            int one = 1;
+            setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&one), sizeof(one));
+            sockaddr_in at{};
+            at.sin_family = AF_INET;
+            at.sin_port = htons(port);
+            at.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (listener == kNoSock || ::bind(listener, reinterpret_cast<sockaddr *>(&at), sizeof(at)) != 0 || ::listen(listener, 1) != 0)
+            {
+                KM_ERROR(Game, "netplay: cannot open port " << port);
+                g_role = 0;
+                return;
+            }
+            KM_INFO(Game, "netplay: host, waiting for player 2 on port " << port);
+            std::thread([listener] {
+                const Sock s = ::accept(listener, nullptr, nullptr);
+                closeSock(listener);
+                if (s == kNoSock)
+                    return;
+                noDelay(s);
+                g_sock = s;
+                const std::string text = settingsText();
+                sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
+                KM_INFO(Game, "netplay: player 2 connected");
+                receiveLoop();
+            }).detach();
+        }
+        else
+        {
+            addrinfo hints{}, *found = nullptr;
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(address.c_str(), std::to_string(port).c_str(), &hints, &found) != 0 || !found)
+            {
+                KM_ERROR(Game, "netplay: cannot resolve " << address);
+                g_role = 0;
+                return;
+            }
+            KM_INFO(Game, "netplay: joining " << address << ":" << port);
+            for (int attempt = 0; attempt < 120 && g_sock == kNoSock; ++attempt) // up to 2 minutes for the host
+            {
+                const Sock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (::connect(s, found->ai_addr, static_cast<int>(found->ai_addrlen)) == 0)
+                    g_sock = s;
+                else
+                {
+                    closeSock(s);
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            }
+            freeaddrinfo(found);
+            uint32_t type = 0;
+            std::string text;
+            if (g_sock == kNoSock || !recvMsg(type, text) || type != kSettings)
+            {
+                KM_ERROR(Game, "netplay: no host at " << address << ":" << port);
+                g_role = 0;
+                return;
+            }
+            noDelay(g_sock);
+            std::istringstream lines(text);
+            for (std::string line; std::getline(lines, line);)
+            {
+                const size_t eq = line.find('=');
+                setEnv(line.substr(0, eq), eq == std::string::npos ? nullptr : line.c_str() + eq + 1);
+            }
+            KM_INFO(Game, "netplay: joined; the host's gameplay settings are in use");
+            std::thread(receiveLoop).detach();
+        }
+        for (const auto &f : kForced)
+            setEnv(f[0], f[1]);
+        g_phase = Phase::Waiting;
+    }
+
+    int localPlayer() { return g_role; }
+
+    void onFrame(uint8_t *rdram)
+    {
+        g_ram = rdram;
+        switch (g_phase)
+        {
+        case Phase::Waiting:
+            if (g_role == 2)
+            {
+                if (!g_sentReady && ++g_boot >= 30u) // the game loop is up
+                {
+                    sendMsg(kReady, nullptr, 0u);
+                    g_sentReady = true;
+                    KM_INFO(Game, "netplay: ready, waiting for the host's state");
+                }
+                std::string state;
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    state.swap(g_state);
+                }
+                if (state.size() < 8u)
+                    return;
+                uint32_t size, card;
+                std::memcpy(&size, state.data(), 4);
+                if (size + 8u > state.size())
+                    return;
+                std::memcpy(&card, state.data() + 4u + size, 4);
+                const fs::path file = g_dir / "join.state";
+                std::ofstream(file, std::ios::binary | std::ios::trunc).write(state.data() + 4, size);
+                if (card && 8u + size + card <= state.size())
+                {
+                    // In place (the card may be open): the host's card, so saves and the game's card checks agree.
+                    std::error_code ec;
+                    fs::create_directories(cardPath().parent_path(), ec);
+                    std::fstream out(cardPath(), std::ios::binary | std::ios::in | std::ios::out);
+                    if (!out)
+                        out.open(cardPath(), std::ios::binary | std::ios::out | std::ios::trunc);
+                    out.write(state.data() + 8 + size, card);
+                }
+                g_loads = ps2x::savestate::loadCount();
+                ps2x::savestate::requestLoad(file);
+                g_phase = Phase::Loading;
+                KM_INFO(Game, "netplay: the host's state arrived (" << (size >> 10) << " KB, card " << (card >> 10) << " KB), loading");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (!g_ready)
+                    return;
+            }
+            g_saves = ps2x::savestate::saveCount();
+            ps2x::savestate::requestSave(g_dir / "host.state");
+            g_phase = Phase::Saving;
+            return;
+        case Phase::Saving:
+        {
+            if (ps2x::savestate::saveCount() == g_saves)
+                return;
+            std::string state, card;
+            if (!readFile(g_dir / "host.state", state))
+            {
+                lose("the state could not be saved");
+                return;
+            }
+            readFile(cardPath(), card);
+            std::string msg(4u, '\0');
+            uint32_t n = static_cast<uint32_t>(state.size());
+            std::memcpy(msg.data(), &n, 4);
+            msg += state;
+            n = static_cast<uint32_t>(card.size());
+            msg.append(reinterpret_cast<const char *>(&n), 4);
+            msg += card;
+            sendMsg(kState, msg.data(), static_cast<uint32_t>(msg.size()));
+            g_loads = ps2x::savestate::loadCount();
+            ps2x::savestate::requestLoad(g_dir / "host.state"); // both start from the same loaded state
+            g_phase = Phase::Loading;
+            KM_INFO(Game, "netplay: state sent to player 2 (" << (state.size() >> 10) << " KB, card " << (card.size() >> 10) << " KB)");
+            return;
+        }
+        case Phase::Loading:
+            if (ps2x::savestate::loadCount() != g_loads)
+                startRunning();
+            else
+                return;
+            [[fallthrough]];
+        case Phase::Running:
+            step();
+            return;
+        default:
+            return;
+        }
+    }
+
+    void padTap(uint32_t port, ps2x::iop::PadInputState &state)
+    {
+        if (g_role == 0)
+            return;
+        if (port == 1u)
+        {
+            state = {}; // a pad 2 on both machines; its bytes come from the session (padRead)
+            state.connected = true;
+            return;
+        }
+        if (g_role == 2 && std::getenv("KAMITE_COOP_TEST_P2"))
+            coop::testPad2(state); // test: player 2's scripted pad (walk and punch) as this machine's
+        uint8_t status[32];
+        test_mode::padStatus(state, status);
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        std::memcpy(g_local.data(), status + 2, kBytes);
+    }
+
+    bool padRead(uint32_t port, uint32_t slot, uint8_t *status)
+    {
+        if (!g_inject || slot != 0u || port > 1u)
+            return false;
+        std::memcpy(status, g_now[port].data(), kBytes);
+        return true;
+    }
+}

@@ -30,6 +30,7 @@
 #include "kamite/strafing_tiger.h"
 #include "kamite/buck_breaker.h"
 #include "kamite/coop.h"
+#include "kamite/netplay.h"
 #include "kamite/mash_assist.h"
 #include "kamite/punish_fit.h"
 #include "kamite/npc_poses.h"
@@ -959,6 +960,7 @@ int main(int argc, char *argv[])
         settingNotes.push_back(std::move(note));
     if (!migrationNote.empty())
         settingNotes.insert(settingNotes.begin(), migrationNote);
+    kamite::netplay::boot(exeDir); // KAMITE_NET: open the port, or join the host and take its gameplay settings
     kamite::test_mode::keepBootSettings(settingNotes); // a replay writes them beside its outputs (<case>.<rate>.settings.txt)
     kamite::setCameraIniPath(exeDir / "GHR.ini"); // the F2 menu's Camera tab saves there
     if (writeSettingsOnly)
@@ -1111,6 +1113,8 @@ int main(int argc, char *argv[])
     // KAMITE_MC_DIR=<folder>: memory cards from another folder (test drivers use a copy).
     if (const char *mcDir = std::getenv("KAMITE_MC_DIR"); mcDir && *mcDir)
         paths.mcRoot = fs::path(mcDir) / "mc0";
+    if (kamite::netplay::localPlayer() == 2) // the joined player's card is the host's copy: his own stays untouched
+        paths.mcRoot = exeDir / "netplay" / "memcards" / "mc0";
     setDefaultEnv("PS2X_GS_SHADER_CACHE_DIR", (cacheDir / "gs_shaders").string());
     paths.cdImage = fs::absolute(iso);
     // Disc image prefetch (2026-10-18): the game's disc reads are synchronous here (sceCdRead on the EE thread), so a

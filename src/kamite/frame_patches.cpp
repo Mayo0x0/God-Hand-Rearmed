@@ -40,6 +40,7 @@
 #include "kamite/npc_poses.h"
 #include "kamite/debug_tools.h"
 #include "kamite/coop.h"
+#include "kamite/netplay.h"
 #include "kamite/npc_tools.h"
 #include "kamite/sprint_traversal.h"
 #include "kamite/hitbox_overlay.h"
@@ -1843,6 +1844,7 @@ namespace kamite
             options_screen::onFrame(rdram, ctx, runtime); // the game's own options from GHR.ini, the volumes
             npc_poses::onFrame(rdram, ctx, runtime);
             debug_tools::onFrame(rdram, ctx, runtime);
+            netplay::onFrame(rdram); // KAMITE_NET: the session's start and the lockstep (before co-op reads the pads)
             coop::onFrame(rdram, ctx, runtime); // KAMITE_COOP: player 2 bookkeeping, test jumps
             sprint_traversal::onFrame(rdram, ctx, runtime); // Busta-Chan Jive: a window with a room jump starts it
             npc_tools::onFrame(rdram, ctx, runtime);

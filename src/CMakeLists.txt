@@ -59,6 +59,7 @@ set(KAMITE_HOST_SOURCES
     kamite/strafe_motions.cpp
     kamite/buck_breaker.cpp
     kamite/coop.cpp
+    kamite/netplay.cpp
     kamite/mash_assist.cpp
     kamite/punish_fit.cpp
     kamite/texture_slots.cpp

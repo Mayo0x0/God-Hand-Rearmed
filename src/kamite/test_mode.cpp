@@ -23,6 +23,7 @@
 // is lost.
 #include "kamite/test_mode.h"
 #include "kamite/coop.h"
+#include "kamite/netplay.h"
 #include "kamite/paths.h"
 #include "kamite/widescreen.h"
 #include "kamite/frame_patches.h"
@@ -1631,9 +1632,17 @@ namespace kamite::test_mode
         void padTap(uint32_t port, uint32_t slot, ps2x::iop::PadInputState &state)
         {
             if (port == 1u && slot == 0u)
+            {
                 kamite::coop::testPad2(state); // KAMITE_COOP_TEST_P2: scripted controller 2 (coop.cpp)
+                kamite::netplay::padTap(1u, state);
+            }
             if (port != 0u || slot != 0u)
                 return;
+            struct Local // netplay: this machine's pad once the scripted run or replay below has set it
+            {
+                ps2x::iop::PadInputState &state;
+                ~Local() { kamite::netplay::padTap(0u, state); }
+            } local{state};
             std::lock_guard<std::mutex> lock(g_mutex);
             Run &run = g_run;
             if (run.phase == Run::Phase::Off)
@@ -1665,6 +1674,8 @@ namespace kamite::test_mode
         // at sp. Recording: keep it. Replay: the recorded one instead.
         void padReadCopy(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
+            if (kamite::netplay::padRead(g_readPort, g_readSlot, rdram + ((GPR_U32(ctx, 29) + kReadFirst) & PS2_RAM_MASK)))
+                return; // netplay: both players' agreed pads
             if (g_readPort != 0u || g_readSlot != 0u)
                 return;
             uint8_t *status = rdram + ((GPR_U32(ctx, 29) + kReadFirst) & PS2_RAM_MASK);
@@ -1720,6 +1731,8 @@ namespace kamite::test_mode
             std::memcpy(status, entries[pick].bytes, kReadBytes);
         }
     }
+
+    void padStatus(const ps2x::iop::PadInputState &state, uint8_t *status) { toStatus(state, status); }
 
     void keepBootSettings(const std::vector<std::string> &notes)
     {

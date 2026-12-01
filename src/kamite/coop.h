@@ -11,6 +11,8 @@ namespace kamite::coop
     void onFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     // The shared camera's distance factor (1 = the game's; more as the two players separate). Game thread.
     float cameraZoom();
+    // Player 2's Gene (guest address), 0 = none. Game thread.
+    uint32_t player2Object();
     // Extra camera pitch (radians, more = from higher) for the overview mode. Game thread.
     float cameraPitchAdd();
     // True while player 2's health bar is drawn (the second pass of cCockPlBar trans): hud_layout shifts its quads.
