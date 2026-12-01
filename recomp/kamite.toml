@@ -74,6 +74,10 @@ flag = "coop"
 address = "0x001FA750"
 hook = "km_coop_add_gold"
 flag = "coop"
+[[patches.hooks]] # cCockMoney trans func_00143998 epilogue (lq s0; s2 = widget + 0xB0): player 2's gold counter
+address = "0x00143A60"
+hook = "km_coop_money"
+flag = "coop"
 [[patches.hooks]] # func_00125048 (the roulette's list, built in Gene's move): whose wheel it is
 address = "0x0012504C"
 hook = "km_coop_roulette_list"

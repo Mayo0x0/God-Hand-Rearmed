@@ -87,6 +87,7 @@ namespace kamite::coop
         void menuFrame();
         void initP2Data();
         int setLive(int who);
+        bool screenOpen();
         void fullVitalIfDead();
 
         // A guest function run to its end on a copy of the registers; returns $v0. Unlike buck_breaker's callGuest it
@@ -340,6 +341,13 @@ namespace kamite::coop
             g_zoom += (want - g_zoom) * 0.1f; // the camera's own easing rate (its fov eases by 0.1 a frame)
             g_zoomOut.store(g_zoom, std::memory_order_relaxed);
             std::memcpy(g_camSaved, g_ram + (a & PS2_RAM_MASK), 16);
+            // KAMITE_COOP_TEST_VIEW=p2 (test only): the camera on P2 instead, as a second machine online would show it.
+            static const bool viewP2 = [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                const float m = viewP2 ? rdf(b + 4u * i) : (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
+                std::memcpy(g_ram + ((a + 4u * i) & PS2_RAM_MASK), &m, 4);
+            }
             // Side view, after the camera's update (cameraEnd): its eye turned about its look point so that it looks
             // across the line between the players. The game's own eye is put back here first, so the camera's own
             // easing never sees the turn. (Turning P1's facing or matrix for the update did not move the camera: it keeps
@@ -456,6 +464,8 @@ namespace kamite::coop
                 return;
             std::ofstream out(p2DataPath(), std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char *>(g_p2Data), kDataEnd);
+            const uint32_t p1Gold = rd32(coreData() + 0x20u); // P1's gold then: P2's is kept as a difference to it
+            out.write(reinterpret_cast<const char *>(&p1Gold), 4);
         }
 
         // First player 2 of the session: his fields from coop_p2.dat, or a copy of P1's (a fresh P2 starts as P1 is).
@@ -465,10 +475,17 @@ namespace kamite::coop
                 return;
             const uint32_t data = coreData();
             std::ifstream in(p2DataPath(), std::ios::binary);
-            uint8_t file[kDataEnd];
+            uint8_t file[kDataEnd + 4];
             if (in && in.read(reinterpret_cast<char *>(file), kDataEnd) && in.gcount() == kDataEnd)
             {
                 std::memcpy(g_p2Data, file, kDataEnd);
+                // Gold: P1's save may be another one than when the file was written (a new game, an older save):
+                // P2 gets P1's gold now plus the difference he had then (none known: the same as P1).
+                int32_t p2Then, p1Then = 0, p1Now = static_cast<int32_t>(rd32(data + 0x20u));
+                std::memcpy(&p2Then, g_p2Data + 0x20u, 4);
+                const bool known = in.read(reinterpret_cast<char *>(&p1Then), 4) && in.gcount() == 4;
+                const int32_t gold = std::clamp<int32_t>(p1Now + (known ? p2Then - p1Then : 0), 0, 999999);
+                std::memcpy(g_p2Data + 0x20u, &gold, 4);
                 std::memcpy(g_p2Data + 0x84u, g_p2Data + 0x80u, 4); // a new session starts with full vital (the file keeps the last)
                 KM_INFO(Game, "coop: player 2's data from " << p2DataPath().string());
             }
@@ -566,7 +583,46 @@ namespace kamite::coop
             g_actionSwapped = true;
         }
 
-        void actionEnd(uint8_t *, R5900Context *, PS2Runtime *)
+        // Stomping together: Gene's action chooser offers the stomp on a downed enemy (SetActionStamp 0x2DBC10:
+        // cActionButton_set(mgr, 0xA, 4, button 0, callback 0x2DBCA0, enemy)) and the action-button update fires the
+        // callback for "the player" (P1) on his press. The callback only sets the player's target (+0x640 = enemy) and
+        // phase (mode 0, phase 0x11); here it is fired for P2 too when he presses the same button (command bit 35 of his
+        // pad record, the unit's +0x20 = 0) within 3 m of that enemy: both can stomp the one enemy at once.
+        constexpr uint32_t kActionMgr = 0x568288u, kStompCallback = 0x2DBCA0u;
+        uint32_t g_stomps = 0, g_stompSeen = 0;
+
+        void stompP2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!g_p2 || !isGene(g_p2) || hp(g_p2) <= 0 || g_swapped || g_retargeted || g_leads || screenOpen())
+                return;
+            uint64_t command;
+            std::memcpy(&command, g_p2Rec + (0x1A0u - kPadRec), 8);
+            const bool pressed = (command & (uint64_t(1) << 35)) != 0;
+            for (uint32_t i = 0; i < 8u; ++i) // the manager's 8 units (+0x104, 0x44 each; func_001F7798)
+            {
+                const uint32_t unit = kActionMgr + 0x104u + 0x44u * i;
+                if (rd32(unit + 0x10u) == kStompCallback && rd32(unit + 0xCu) == 1u)
+                    ++g_stompSeen;
+                if (!pressed)
+                    continue;
+                if (rd32(unit + 0x10u) != kStompCallback || rd32(unit + 0xCu) != 1u || rd32(unit + 0x20u) != 0u)
+                    continue;
+                const uint32_t enemy = rd32(unit + 0x14u);
+                if (!enemy || dist2(g_p2, enemy) > 3.0f * 3.0f)
+                    continue;
+                const int live = setLive(2);
+                const uint32_t player = rd32(kPlayerObj);
+                wr32(kPlayerObj, g_p2);
+                callGuest(rdram, ctx, runtime, kStompCallback, {enemy});
+                wr32(kPlayerObj, player);
+                setLive(live);
+                ++g_stomps;
+                KM_INFO(Game, "coop: player 2 stomps too (phase 0x" << std::hex << int(g_ram[(g_p2 & PS2_RAM_MASK) + 0x2F5]) << ")");
+                return;
+            }
+        }
+
+        void actionRestore()
         {
             if (!g_actionSwapped)
                 return;
@@ -574,6 +630,12 @@ namespace kamite::coop
             swapPads();
             setLive(g_actionLive);
             g_actionSwapped = false;
+        }
+
+        void actionEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            actionRestore();
+            stompP2(rdram, ctx, runtime);
         }
 
         // ---- Menus for player 2 -----------------------------------------------------------------------------------------
@@ -709,6 +771,51 @@ namespace kamite::coop
             setLive(was);
         }
 
+        // Player 2's money: the gold counter under the minimap (cCockMoney, trans func_00143998) drawn a second time
+        // right after P1's (hook at its epilogue 0x143A60, $s2 = the widget + 0xB0), with P2's gold in the number its
+        // text prints (the print data *(widget +0x94) +0x84, read when drawn) and its "+gold" pop-ups off (+0x1B0[16]);
+        // hud_layout moves that pass down under P1's (moneyP2Pass). No rolling count for P2: the number is his gold.
+        constexpr uint32_t kMoneyTrans = 0x143998u;
+        bool g_moneyPass2 = false;
+        uint32_t g_moneyPasses = 0;
+        float g_moneyWidth[2] = {0.0f, 0.0f}; // the counter's text width in each pass (log: the digits differ)
+
+        // Both counters smaller, right-aligned where P1's ends, P2's under it with a gap: hud_layout reports P1's
+        // counter's extent each frame (before this change) and scales every counter vertex about its top-right corner.
+        constexpr float kMoneyScale = 0.7f, kMoneyGap = 6.0f;
+        float g_moneyNow[4] = {1e9f, -1e9f, 1e9f, -1e9f}, g_moneyExt[4] = {0, 0, 0, 0}; // x0 x1 y0 y1
+        bool g_moneySeen = false;
+
+        void secondMoney(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (g_moneyPass2 || !g_p2 || !isGene(g_p2) || !g_p2DataReady || !coreData())
+                return;
+            if (g_moneyNow[0] < g_moneyNow[1])
+            {
+                std::memcpy(g_moneyExt, g_moneyNow, sizeof(g_moneyExt));
+                g_moneySeen = true;
+            }
+            g_moneyNow[0] = g_moneyNow[2] = 1e9f;
+            g_moneyNow[1] = g_moneyNow[3] = -1e9f;
+            const uint32_t widget = GPR_U32(ctx, 18) - 0xB0u;
+            const uint32_t print = rd32(widget + 0x94u);
+            if (!print)
+                return;
+            int32_t gold;
+            std::memcpy(&gold, g_live == 2 ? g_ram + ((coreData() + 0x20u) & PS2_RAM_MASK) : g_p2Data + 0x20u, 4);
+            const uint32_t shown = rd32(print + 0x84u);
+            uint8_t pops[16];
+            std::memcpy(pops, g_ram + ((widget + 0x1B0u) & PS2_RAM_MASK), 16);
+            std::memset(g_ram + ((widget + 0x1B0u) & PS2_RAM_MASK), 0, 16);
+            wr32(print + 0x84u, static_cast<uint32_t>(std::max(0, gold)));
+            g_moneyPass2 = true;
+            callGuest(rdram, ctx, runtime, kMoneyTrans, {widget});
+            g_moneyPass2 = false;
+            ++g_moneyPasses;
+            wr32(print + 0x84u, shown);
+            std::memcpy(g_ram + ((widget + 0x1B0u) & PS2_RAM_MASK), pops, 16);
+        }
+
         // Both bars side by side: hud_layout reports each frame's extent of P1's bar (as drawn by the game, before this
         // change) and scales every player-bar vertex about its bottom-left corner; P2's pass is moved right by one
         // scaled bar width and a gap. Last frame's extent is used, so nothing moves before one has been seen.
@@ -722,8 +829,7 @@ namespace kamite::coop
             const uint32_t obj = GPR_U32(ctx, 5);
             if (g_rouletteSwapped) // safety: a wheel pass that never reached its end hook
                 rouletteEnd(rdram, ctx, runtime);
-            if (g_actionSwapped)
-                actionEnd(rdram, ctx, runtime);
+            actionRestore();
             if (!g_p2 || !isGene(g_p2))
                 return;
             const uint32_t p1 = player1();
@@ -854,7 +960,8 @@ namespace kamite::coop
                                             << " gold live " << (coreData() ? int(rd32(coreData() + 0x20u)) : -1) << " other "
                                             << [] { int32_t g; std::memcpy(&g, g_p2Data + 0x20u, 4); return g; }() << " live p" << g_live << " orbs rec " << orbs(coreData() ? rd32(kCoreSave) + 0xA8u : 0u, nullptr)
                                             << " other " << orbs(0u, g_p2Data + 0xA8u)
-                                            << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown << " lv pts " << rd16s(coreData() + 0x1Cu) << " bar lv p1 " << g_p1Lv << " p2 " << g_p2Lv
+                                            << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown << " stomps " << g_stomps << " seen " << g_stompSeen << " money passes " << g_moneyPasses << " width p1 " << g_moneyWidth[0] << " p2 " << g_moneyWidth[1]
+                                            << " lv pts " << rd16s(coreData() + 0x1Cu) << " bar lv p1 " << g_p1Lv << " p2 " << g_p2Lv
                                             << " bar ext " << g_ext[0] << ".." << g_ext[1] << " x " << g_ext[2] << ".." << g_ext[3]);
             }
             g_enemies = g_onP2 = 0; // P2 moves once a frame: the counts are per frame
@@ -866,6 +973,29 @@ namespace kamite::coop
     float cameraPitchAdd() { return g_p2 ? g_pitchOut : 0.0f; }
 
     bool hudP2Pass() { return g_barPass2; }
+    bool moneyP2Pass() { return g_moneyPass2; }
+
+    bool moneyLayout(float &ax, float &ay, float &scale, float &dy)
+    {
+        if (!g_moneySeen || !g_p2 || !isGene(g_p2))
+            return false;
+        ax = g_moneyExt[1];
+        ay = g_moneyExt[2];
+        scale = kMoneyScale;
+        dy = g_moneyPass2 ? (g_moneyExt[3] - g_moneyExt[2]) * kMoneyScale + kMoneyGap : 0.0f;
+        return true;
+    }
+
+    void noteMoneyExtent(float x0, float x1, float y0, float y1)
+    {
+        if (g_moneyPass2)
+            return;
+        g_moneyNow[0] = std::min(g_moneyNow[0], x0);
+        g_moneyNow[1] = std::max(g_moneyNow[1], x1);
+        g_moneyNow[2] = std::min(g_moneyNow[2], y0);
+        g_moneyNow[3] = std::max(g_moneyNow[3], y1);
+    }
+    void noteMoneyWidth(float width) { g_moneyWidth[g_moneyPass2 ? 1 : 0] = width; }
     bool barLayout(bool p2, float &ax, float &ay, float &scale, float &dx)
     {
         if (!g_extSeen || !g_p2 || !isGene(g_p2))
@@ -903,6 +1033,22 @@ namespace kamite::coop
             return;
         }
         static const std::string mode = [] { const char *v = std::getenv("KAMITE_COOP_TEST_P2"); return std::string(v ? v : ""); }();
+        if (mode == "stomp") // walk + Square for 1.5 s, then Circle every few polls for 0.5 s (the stomp button)
+        {
+            const uint32_t m = polls.fetch_add(1u) % 120u;
+            state = {};
+            state.connected = true;
+            if (m < 40u)
+                state.leftY = 0x00u;
+            if (m >= 40u && m < 90u && (m % 10u) < 4u)
+            {
+                state.buttons = 0x8000u;
+                state.pressure[static_cast<size_t>(ps2x::iop::PadPressure::Square)] = 0xFFu;
+            }
+            if (m >= 90u && (m % 6u) < 3u)
+                state.buttons = 0x2000u; // Circle (command bit 35: the stomp button, A on a Switch pad)
+            return;
+        }
         if (mode == "toggle" || mode == "roulette")
         {
             // toggle: L3+R3 every 20 s. roulette: R1 every 20 s (opens the wheel), Cross 1 s later (picks).
@@ -1077,6 +1223,29 @@ namespace kamite::coop
             KM_INFO(Game, "coop: test gold +" << goldAmount << ": record " << int32_t(rd32(coreData() + 0x20u))
                                                << ", other wallet " << other << ", live p" << g_live);
         }
+        // KAMITE_COOP_TEST_STOMP=frame: the stomp callback fired for P2 on the nearest enemy (as stompP2 does), phase logged.
+        static uint32_t stompFrame = 0;
+        if (g_frame == 1u)
+            if (const char *v = std::getenv("KAMITE_COOP_TEST_STOMP"); v && *v)
+                stompFrame = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        if (stompFrame && g_frame >= stompFrame && g_on && g_p2 && isGene(g_p2) && !g_target.empty())
+        {
+            uint32_t best = 0;
+            for (const auto &e : g_target)
+                if (inObjectList(e.first) && isEnemy(e.first) && (!best || dist2(g_p2, e.first) < dist2(g_p2, best)))
+                    best = e.first;
+            if (best)
+            {
+                const uint32_t player = rd32(kPlayerObj);
+                wr32(kPlayerObj, g_p2);
+                callGuest(rdram, ctx, runtime, kStompCallback, {best});
+                wr32(kPlayerObj, player);
+                const uint8_t *g = g_ram + (g_p2 & PS2_RAM_MASK);
+                KM_INFO(Game, "coop: test stomp: p2 mode " << int(g[0x2F4]) << " phase 0x" << std::hex << int(g[0x2F5]) << " target 0x"
+                                                           << rd32(g_p2 + 0x640u) << " (enemy 0x" << best << ")");
+                stompFrame = 0;
+            }
+        }
         // KAMITE_COOP_TEST_LEVEL=frame:points: the level gauge's points (save +0x1C, shared) set at that frame.
         static uint32_t levelFrame = 0;
         static int levelPoints = 0;
@@ -1111,6 +1280,7 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_camera_end", &cameraEnd);
         ps2xRegisterHostHook("km_coop_plbar", &secondBar);
         ps2xRegisterHostHook("km_coop_add_gold", &addGoldBoth);
+        ps2xRegisterHostHook("km_coop_money", &secondMoney);
         ps2xRegisterHostHook("km_coop_roulette_list", &rouletteList);
         ps2xRegisterHostHook("km_coop_roulette_begin", &rouletteBegin);
         ps2xRegisterHostHook("km_coop_roulette_end", &rouletteEnd);

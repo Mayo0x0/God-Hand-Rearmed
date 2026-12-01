@@ -15,6 +15,14 @@ namespace kamite::coop
     float cameraPitchAdd();
     // True while player 2's health bar is drawn (the second pass of cCockPlBar trans): hud_layout shifts its quads.
     bool hudP2Pass();
+    // Player 2's gold counter: the money widget drawn a second time (hud_layout moves it under player 1's).
+    bool moneyP2Pass();
+    // Both gold counters smaller (scale about (ax, ay), P1's top-right corner), P2's moved down by dy. False: as drawn.
+    bool moneyLayout(float &ax, float &ay, float &scale, float &dy);
+    // P1's counter's extent as the game draws it (ignored in P2's pass).
+    void noteMoneyExtent(float x0, float x1, float y0, float y1);
+    // The counter's measured text width (hud_layout moneyText), for the log.
+    void noteMoneyWidth(float width);
     // Both health bars side by side (hud_layout, every player-bar vertex): scale about (ax, ay), then dx to the right
     // for player 2's pass. False when there is no player 2 (or no extent seen yet): draw as the game does.
     bool barLayout(bool p2, float &ax, float &ay, float &scale, float &dx);

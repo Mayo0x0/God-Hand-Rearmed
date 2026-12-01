@@ -455,6 +455,27 @@ namespace kamite::hud
                 y0 += dy;
                 y1 += dy;
             }
+            // Co-op: both gold counters smaller, P2's (coop.cpp secondMoney) under P1's: scaled about P1's counter's
+            // top-right corner (the "+gold" pop-ups go with them; the action prompt above y 80 does not).
+            if (g_ctx.active && g_ctx.key == kMoney && y0 >= kMoneyMinY && !menuNow())
+            {
+                coop::noteMoneyExtent(x0, x1, y0, y1);
+                float ax, ay, s, dy;
+                if (coop::moneyLayout(ax, ay, s, dy))
+                {
+                    for (int i = 0; i < n; ++i)
+                    {
+                        xs[i] = ax + (xs[i] - ax) * s;
+                        write32(rdram, address + 16u * i, static_cast<uint32_t>(static_cast<int32_t>(std::lround(xs[i] * 16.0f)) + offset));
+                        const float y = static_cast<float>(static_cast<int32_t>(read32(rdram, address + 16u * i + 4u)) - yOffset) / 16.0f;
+                        write32(rdram, address + 16u * i + 4u, static_cast<uint32_t>(static_cast<int32_t>(std::lround((ay + (y - ay) * s + dy) * 16.0f)) + yOffset));
+                    }
+                    x0 = ax + (x0 - ax) * s;
+                    x1 = ax + (x1 - ax) * s;
+                    y0 = ay + (y0 - ay) * s + dy;
+                    y1 = ay + (y1 - ay) * s + dy;
+                }
+            }
             // Co-op: player 2's bar, the player bar drawn a second time (coop.cpp secondBar), above player 1's.
             // Co-op: both players' bars smaller and side by side (coop.cpp barLayout; player 2's is the bar drawn a
             // second time). Scaled about P1's bar's bottom-left corner, in the same screen units as the nudge above.
@@ -676,7 +697,22 @@ namespace kamite::hud
                 anchor = 0.5f * width;
             }
             dumpPrim("strip", caller, xs, xs, 0.0f, 0.0f, g_ctx.active ? "hud" : "centred", anchor);
-            const float x = anchor + (xs - anchor) * g_k;
+            float x = anchor + (xs - anchor) * g_k;
+            // Co-op: the level meter's arc (a strip the player bar draws) scaled and placed with its bar (barLayout);
+            // its y is already at $sp+0x44.
+            if (g_ctx.active && g_ctx.key == kPlayerBar)
+            {
+                const bool p2 = coop::hudP2Pass();
+                float ax, ay, s, dx;
+                if (coop::barLayout(p2, ax, ay, s, dx))
+                {
+                    x = ax + (x - ax) * s + dx;
+                    const uint32_t ya = GPR_U32(ctx, 29) + 0x44u;
+                    const int32_t yOff = static_cast<int32_t>(read32(rdram, kScreenYOffset)) * 16;
+                    const float y = static_cast<float>(static_cast<int32_t>(read32(rdram, ya)) - yOff) / 16.0f;
+                    write32(rdram, ya, static_cast<uint32_t>(static_cast<int32_t>(std::lround((ay + (y - ay) * s) * 16.0f)) + yOff));
+                }
+            }
             SET_GPR_S32(ctx, 7, static_cast<int32_t>(std::lround(x * 16.0f)) + offset);
         }
 
@@ -851,6 +887,13 @@ namespace kamite::hud
         {
             // The style letters ride in the same two entries: the keyboard's line over the level meter at 4:3 (no
             // override there) was right-aligned to the minimap with the counter (K, Nov 20).
+            if (g_inIdTrans && g_moneyLayout != 0u && g_curLayout == g_moneyLayout && g_entry != 0u &&
+                g_entry == (read32(rdram, g_moneyLayout + kMoneyText) & PS2_RAM_MASK))
+            {
+                float w;
+                std::memcpy(&w, rdram + ((GPR_U32(ctx, 18) + 0x70u) & PS2_RAM_MASK), sizeof(w));
+                coop::noteMoneyWidth(w); // co-op log: the counter's width in each player's pass
+            }
             if (!g_inIdTrans || g_moneyLayout == 0u || g_curLayout != g_moneyLayout || g_entryOverride || g_styleEntry || menuNow() ||
                 !std::isfinite(g_radarRight))
                 return;
