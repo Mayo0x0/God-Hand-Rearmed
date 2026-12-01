@@ -21,6 +21,7 @@
 // A HUD group's anchor comes from its x extent in the previous frame (before narrowing): narrower than 12% of the
 // screen = its own centre (button prompts over things in the 3D view); else by the third its centre is in: the
 // screen's left edge, centre or right edge.
+#include "kamite/coop.h"
 #include "kamite/hud_layout.h"
 #include "runtime/ps2_hotkeys.h"
 #include "kamite/game_layout.h"
@@ -453,6 +454,31 @@ namespace kamite::hud
                 x1 += dx;
                 y0 += dy;
                 y1 += dy;
+            }
+            // Co-op: player 2's bar, the player bar drawn a second time (coop.cpp secondBar), above player 1's.
+            // Co-op: both players' bars smaller and side by side (coop.cpp barLayout; player 2's is the bar drawn a
+            // second time). Scaled about P1's bar's bottom-left corner, in the same screen units as the nudge above.
+            if (g_ctx.active && g_ctx.key == kPlayerBar)
+            {
+                const bool p2 = coop::hudP2Pass();
+                if (!p2)
+                    coop::noteBarExtent(x0, x1, y0, y1);
+                float ax, ay, s, dx;
+                if (coop::barLayout(p2, ax, ay, s, dx))
+                {
+                    for (int i = 0; i < n; ++i)
+                    {
+                        xs[i] = ax + (xs[i] - ax) * s + dx;
+                        write32(rdram, address + 16u * i, static_cast<uint32_t>(static_cast<int32_t>(std::lround(xs[i] * 16.0f)) + offset));
+                        const float y = static_cast<float>(static_cast<int32_t>(read32(rdram, address + 16u * i + 4u)) - yOffset) / 16.0f;
+                        const float ny = ay + (y - ay) * s;
+                        write32(rdram, address + 16u * i + 4u, static_cast<uint32_t>(static_cast<int32_t>(std::lround(ny * 16.0f)) + yOffset));
+                    }
+                    x0 = ax + (x0 - ax) * s + dx;
+                    x1 = ax + (x1 - ax) * s + dx;
+                    y0 = ay + (y0 - ay) * s;
+                    y1 = ay + (y1 - ay) * s;
+                }
             }
             if (g_ctx.active && g_ctx.key == kRadar && x1 - x0 < 0.9f * width && !menuNow())
             {

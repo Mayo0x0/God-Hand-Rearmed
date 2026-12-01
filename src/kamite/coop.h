@@ -7,6 +7,15 @@ namespace kamite::coop
 {
     // Local co-op prototype (KAMITE_COOP=1): a second Gene on controller 2. Before runtime.run().
     void install(PS2Runtime &runtime);
+    // The shared camera's distance factor (1 = the game's; more as the two players separate). Game thread.
+    float cameraZoom();
+    // True while player 2's health bar is drawn (the second pass of cCockPlBar trans): hud_layout shifts its quads.
+    bool hudP2Pass();
+    // Both health bars side by side (hud_layout, every player-bar vertex): scale about (ax, ay), then dx to the right
+    // for player 2's pass. False when there is no player 2 (or no extent seen yet): draw as the game does.
+    bool barLayout(bool p2, float &ax, float &ay, float &scale, float &dx);
+    // The extent of player 1's bar as the game draws it (screen units of hud_layout, before barLayout).
+    void noteBarExtent(float x0, float x1, float y0, float y1);
     // Test driver for controller 2 (KAMITE_COOP_TEST_P2=1, headless runs): called by test_mode's pad tap for port 2
     // (IOP thread); walks forward and punches in a 2 s loop. Does nothing otherwise.
     void testPad2(ps2x::iop::PadInputState &state);

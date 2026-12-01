@@ -15,6 +15,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ps2_runtime_macros.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -46,9 +47,14 @@ namespace kamite::coop
         constexpr uint32_t kPadRecSize = 0x88u;
 
         uint8_t *g_ram = nullptr;
+        uint32_t g_lastEndPc = 0, g_lastRa = 0; // where the last callGuest ended, and $ra then (diagnostics)
         uint8_t g_p2Rec[kPadRecSize] = {}; // P2's pad record between frames (host side; swapped into GameWork+0x178)
         uint32_t g_p2 = 0;       // P2's object (guest address), 0 = none
         std::unordered_map<uint32_t, uint32_t> g_target; // enemy -> the Gene it goes for (cleared on each spawn)
+        uint32_t g_p2BarOf = 0; // the bar g_p2Bar was copied from (0: copy P1's on next use)
+        // Player 1's bar extent this frame / last frame (barLayout, hud_layout units): x0 x1 y0 y1.
+        float g_extNow[4] = {1e9f, -1e9f, 1e9f, -1e9f}, g_ext[4] = {0, 0, 0, 0}; // x0 x1 y0 y1
+        bool g_extSeen = false;
         uint32_t g_p1 = 0;       // P1 while P2 moves
         bool g_swapped = false;
         uint32_t g_moves = 0;
@@ -60,16 +66,18 @@ namespace kamite::coop
 
         bool isGene(uint32_t obj) { return obj && rd32(obj + kVtablePtr) == kGeneVtable; }
 
-        // A guest function run to its end on a copy of the registers (as buck_breaker's callGuest); returns $v0.
+        // A guest function run to its end on a copy of the registers; returns $v0. Unlike buck_breaker's callGuest it
+        // keeps dispatching as the EE scheduler does (lookupFunction(pc), call, again): a computed jump the generated
+        // code leaves to the dispatcher (a switch's `jr` through a jump table, e.g. 0x2C7364 under
+        // cIDBase_transSprite) returns with pc at the target, and one call alone stopped there (player 2's bar drew
+        // nothing). $ra is the hook's own pc, so the function's `jr ra` ends the loop.
         uint32_t callGuest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t address,
                            std::initializer_list<uint32_t> args)
         {
             if (!runtime->hasFunction(address))
                 return 0;
-            PS2Runtime::RecompiledFunction fn = runtime->lookupFunction(address);
-            if (!fn)
-                return 0;
             const R5900Context saved = *ctx;
+            const uint32_t back = saved.pc; // the hooked instruction: a valid address the call never runs itself
             int reg = 4;
             for (uint32_t a : args)
             {
@@ -78,11 +86,22 @@ namespace kamite::coop
                 SET_GPR_U32(ctx, reg, a); // a macro: it evaluates the index more than once (no reg++ inside)
                 ++reg;
             }
+            SET_GPR_U32(ctx, 31, back);
             ctx->pc = address;
             runtime->eeScheduler().beginHostCall();
-            fn(rdram, ctx, runtime);
+            for (int step = 0; step < 100000 && ctx->pc != back; ++step)
+            {
+                if (ctx->pc == 0u || !runtime->hasFunction(ctx->pc))
+                {
+                    KM_WARN(Game, "coop: host call to 0x" << std::hex << address << " stopped at pc 0x" << ctx->pc);
+                    break;
+                }
+                runtime->lookupFunction(ctx->pc)(rdram, ctx, runtime);
+            }
             runtime->eeScheduler().endHostCall();
             const uint32_t v0 = GPR_U32(ctx, 2);
+            g_lastEndPc = ctx->pc;
+            g_lastRa = GPR_U32(ctx, 31);
             *ctx = saved;
             return v0;
         }
@@ -140,6 +159,23 @@ namespace kamite::coop
             swapRec();
         }
 
+        // `who` beside `anchor`: the anchor's position (getPos, slot 0x68) + 1.5 m on x, through who's setPos (slot
+        // 0x70). The vector is built in the guest stack below $sp; callGuest's copy of $sp is lowered past it.
+        void placeBeside(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t anchor, uint32_t who)
+        {
+            const uint32_t pos = callVirtual(rdram, ctx, runtime, anchor, 0x68u, {});
+            if (!pos)
+                return;
+            const uint32_t sp = GPR_U32(ctx, 29);
+            const uint32_t vec = (sp - 0x100u) & ~0xFu;
+            std::memcpy(g_ram + (vec & PS2_RAM_MASK), g_ram + (pos & PS2_RAM_MASK), 16);
+            const float x = rdf(vec) + 1.5f;
+            std::memcpy(g_ram + (vec & PS2_RAM_MASK), &x, 4);
+            SET_GPR_U32(ctx, 29, vec - 0x40u);
+            callVirtual(rdram, ctx, runtime, who, 0x70u, {vec});
+            SET_GPR_U32(ctx, 29, sp);
+        }
+
         // 0x31C5A0: func_0031C4E0's epilogue, after P1 is made and placed (func_0031C5C0). Both branches end here
         // (the recompiler hooks plain instructions only); the boot / title room (no player) makes a stand-in instead.
         void spawnP2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -167,28 +203,15 @@ namespace kamite::coop
                 KM_WARN(Game, "coop: player 2 initial failed (ok=" << ok << ")");
                 return;
             }
-            // P2 beside P1: P1's position (getPos, slot 0x68) + 1.5 m on x, through P2's setPos (slot 0x70). The
-            // vector is built in the guest stack below $sp; callGuest's copy of $sp is lowered past it.
-            const uint32_t pos = callVirtual(rdram, ctx, runtime, p1, 0x68u, {});
-            if (pos)
-            {
-                const uint32_t sp = GPR_U32(ctx, 29);
-                const uint32_t vec = (sp - 0x100u) & ~0xFu;
-                std::memcpy(g_ram + (vec & PS2_RAM_MASK), g_ram + (pos & PS2_RAM_MASK), 16);
-                const float x = rdf(vec) + 1.5f;
-                std::memcpy(g_ram + (vec & PS2_RAM_MASK), &x, 4);
-                SET_GPR_U32(ctx, 29, vec - 0x40u);
-                callVirtual(rdram, ctx, runtime, p2, 0x70u, {vec});
-                SET_GPR_U32(ctx, 29, sp);
-            }
+            placeBeside(rdram, ctx, runtime, p1, p2);
             std::memcpy(g_p2Rec, g_ram + ((work::kAddress + kPadRec) & PS2_RAM_MASK), kPadRecSize);
             g_p2 = p2;
             g_moves = 0;
             g_target.clear();
+            g_p2BarOf = 0;
             KM_INFO(Game, "coop: player 2 spawned at 0x" << std::hex << p2 << " (player 1 0x" << p1 << ")");
         }
 
-        // MoveObj 0x30F15C: $a1 = the object about to move.
         // Enemies (actor ids 0x200..0x2FF, cObj.actorId +0x2FE) read "the player" (playerObj, Getplayer) during their own
         // move: distances, angles, attacks. Around each enemy's move playerObj is its target: the nearer living Gene,
         // switched only when the other one is kSwitchMargin closer (no flip-flopping between equally near players).
@@ -226,8 +249,125 @@ namespace kamite::coop
             return target;
         }
 
+        // Shared camera. cPlCamera follows one object (pose.obj +0x3F0 / target +0x470: P1) from behind, in its frame.
+        // For the camera's update (cCamManager_update 0x138FC8, hooks at its entry and at 0x139004 where both exits
+        // meet) P1's position (+0xF0 -> the translation of his world matrix) is the midpoint of both Genes, put back
+        // right after: the camera looks between them, nothing else sees the move. The eye's distance (Rearmed's orbit
+        // hook, camera.cpp) is scaled by cameraZoom(): out with the players' separation, eased.
+        constexpr float kLeash = 12.0f;     // metres apart: P2 is brought back beside P1
+        constexpr float kZoomFrom = 2.0f;   // metres apart before the camera starts to pull back
+        constexpr float kZoomPerM = 0.12f;  // extra distance factor per metre beyond that
+        constexpr float kZoomMax = 2.2f;
+        uint8_t g_camSaved[16] = {};
+        uint32_t g_camPos = 0;              // P1's position vector while it holds the midpoint
+        float g_zoom = 1.0f;
+        std::atomic<float> g_zoomOut{1.0f}; // read by camera.cpp's orbit hook (game thread)
+
+        void cameraBegin(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            g_camPos = 0;
+            const uint32_t p1 = rd32(kPlayerObj);
+            if (!g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped || g_retargeted)
+            {
+                g_zoomOut.store(1.0f, std::memory_order_relaxed);
+                return;
+            }
+            const uint32_t a = rd32(p1 + 0xF0u), b = rd32(g_p2 + 0xF0u);
+            const float sep = std::sqrt(dist2(p1, g_p2));
+            const float want = std::min(kZoomMax, 1.0f + std::max(0.0f, sep - kZoomFrom) * kZoomPerM);
+            g_zoom += (want - g_zoom) * 0.1f; // the camera's own easing rate (its fov eases by 0.1 a frame)
+            g_zoomOut.store(g_zoom, std::memory_order_relaxed);
+            std::memcpy(g_camSaved, g_ram + (a & PS2_RAM_MASK), 16);
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                const float m = (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
+                std::memcpy(g_ram + ((a + 4u * i) & PS2_RAM_MASK), &m, 4);
+            }
+            g_camPos = a;
+        }
+
+        void cameraEnd(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (!g_camPos)
+                return;
+            std::memcpy(g_ram + (g_camPos & PS2_RAM_MASK), g_camSaved, 16);
+            g_camPos = 0;
+        }
+
+        // Gene's move writes his hp into the save data every frame (func_00108AB0 0x10988C: cCoreSave_setVital, data +0x84;
+        // max +0x80), which the HUD and the continue screen read. Around P2's move it is put back, so it stays P1's.
+        constexpr uint32_t kCoreSave = 0x569B70u; // D_00569B70: cCoreSave, +0 -> the save data
+        uint32_t g_vitalSaved[2] = {};
+        uint32_t coreData() { return rd32(kCoreSave); }
+
+        // Player 2's bar: the game's own cCockPlBar, run a second time right after P1's is drawn (hook at 0x143468, s4 =
+        // the bar): its move (func_00142060: eases the shown hp, sets the gauge entries) and its trans (func_001430E8:
+        // draws), both on P2's own copy of the bar's state (bar +0x80..+0x27F: the fields move keeps at +0x90..+0x270 and
+        // its three layouts at +0xE0 / +0x190 / +0x210; the next widget starts at +0x280) and with P2's hp and max in the
+        // save data for the calls. P1's state is swapped back after; his own move runs again first thing next frame.
+        // hud_layout scales both bars and puts P2's to the right of P1's (barLayout below).
+        bool g_barPass2 = false;
+        uint32_t g_bars = 0;                   // second-bar passes, for the log
+        uint32_t g_p1Shown = 0, g_p2Shown = 0; // the hp each bar read (+0x94) after its pass, for the log
+        constexpr uint32_t kPlBarMove = 0x142060u;
+        constexpr uint32_t kPlBarTrans = 0x1430E8u;
+        constexpr uint32_t kBarStateFrom = 0x80u, kBarStateSize = 0x200u;
+        uint8_t g_p2Bar[kBarStateSize] = {};
+
+        void swapBarState(uint32_t bar)
+        {
+            uint8_t tmp[kBarStateSize];
+            uint8_t *live = g_ram + ((bar + kBarStateFrom) & PS2_RAM_MASK);
+            std::memcpy(tmp, live, kBarStateSize);
+            std::memcpy(live, g_p2Bar, kBarStateSize);
+            std::memcpy(g_p2Bar, tmp, kBarStateSize);
+        }
+
+        void secondBar(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (g_barPass2 || !g_p2 || !isGene(g_p2))
+                return;
+            const uint32_t data = coreData();
+            const uint32_t bar = GPR_U32(ctx, 20);
+            if (!data || !bar)
+                return;
+            if (g_p2BarOf != bar) // first frame (or a new cockpit): P2's bar starts as P1's
+            {
+                std::memcpy(g_p2Bar, g_ram + ((bar + kBarStateFrom) & PS2_RAM_MASK), kBarStateSize);
+                g_p2BarOf = bar;
+            }
+            const uint32_t saved[2] = {rd32(data + 0x80u), rd32(data + 0x84u)};
+            wr32(data + 0x80u, static_cast<uint32_t>(static_cast<int32_t>(rd16s(g_p2 + 0x548u))));
+            wr32(data + 0x84u, static_cast<uint32_t>(static_cast<int32_t>(std::max<int16_t>(0, hp(g_p2)))));
+            if (g_extNow[0] < g_extNow[1])
+            {
+                std::memcpy(g_ext, g_extNow, sizeof(g_ext));
+                g_extSeen = true;
+            }
+            g_extNow[0] = g_extNow[2] = 1e9f;
+            g_extNow[1] = g_extNow[3] = -1e9f;
+            swapBarState(bar);
+            g_barPass2 = true;
+            ++g_bars;
+            // As the cockpit calls them: move from its widget loop (0x140F10, a2 0xCC there), trans from 0x141588
+            // (a2 5); a0 = a1 = the bar in both.
+            callGuest(rdram, ctx, runtime, kPlBarMove, {bar, bar, 0xCCu});
+            callGuest(rdram, ctx, runtime, kPlBarTrans, {bar, bar, 5u});
+            g_barPass2 = false;
+            g_p2Shown = rd32(bar + 0x94u); // the hp P2's bar read (move: sw v0,0x94 after getVital)
+            swapBarState(bar);
+            g_p1Shown = rd32(bar + 0x94u);
+            wr32(data + 0x80u, saved[0]);
+            wr32(data + 0x84u, saved[1]);
+        }
+
+        // Both bars side by side: hud_layout reports each frame's extent of P1's bar (as drawn by the game, before this
+        // change) and scales every player-bar vertex about its bottom-left corner; P2's pass is moved right by one
+        // scaled bar width and a gap. Last frame's extent is used, so nothing moves before one has been seen.
+        constexpr float kBarScale = 0.62f, kBarGap = 6.0f;
+
         // MoveObj 0x30F15C: $a1 = the object about to move.
-        void beforeMove(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        void beforeMove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t obj = GPR_U32(ctx, 5);
             if (!g_p2 || !isGene(g_p2))
@@ -235,7 +375,19 @@ namespace kamite::coop
             const uint32_t p1 = rd32(kPlayerObj);
             if (obj == g_p2)
             {
+                // Leash: further apart than the shared camera can show, P2 comes back beside P1 (P1 leads: doors,
+                // events and the camera's frame are his).
+                if (isGene(p1) && hp(p1) > 0 && hp(g_p2) > 0 && dist2(p1, g_p2) > kLeash * kLeash)
+                {
+                    placeBeside(rdram, ctx, runtime, p1, g_p2);
+                    KM_INFO(Game, "coop: leash, player 2 brought back beside player 1");
+                }
                 g_p1 = p1;
+                if (const uint32_t data = coreData())
+                {
+                    g_vitalSaved[0] = rd32(data + 0x80u);
+                    g_vitalSaved[1] = rd32(data + 0x84u);
+                }
                 swapPads();
                 wr32(kPlayerObj, g_p2);
                 g_swapped = true;
@@ -266,6 +418,11 @@ namespace kamite::coop
             swapPads();
             wr32(kPlayerObj, g_p1);
             g_swapped = false;
+            if (const uint32_t data = coreData())
+            {
+                wr32(data + 0x80u, g_vitalSaved[0]);
+                wr32(data + 0x84u, g_vitalSaved[1]);
+            }
             if ((++g_moves % 75u) == 1u) // every 2.5 s at 30 FPS: evidence for the headless test
             {
                 const auto pos = [](uint32_t obj) {
@@ -281,10 +438,33 @@ namespace kamite::coop
                                             << " pad2 held 0x" << std::hex << rd32(work::kAddress + kPadBlock)
                                             << std::dec << " | hp p1 " << hp(g_p1) << "/" << rd16s(g_p1 + 0x548u)
                                             << " p2 " << hp(g_p2) << "/" << rd16s(g_p2 + 0x548u)
-                                            << " | enemies " << g_enemies << " on p2 " << g_onP2);
+                                            << " | enemies " << g_enemies << " on p2 " << g_onP2 << " | zoom " << g_zoom << " | save hp " << (coreData() ? int(rd32(coreData() + 0x84u)) : -1)
+                                            << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown
+                                            << " bar ext " << g_ext[0] << ".." << g_ext[1] << " x " << g_ext[2] << ".." << g_ext[3]);
             }
             g_enemies = g_onP2 = 0; // P2 moves once a frame: the counts are per frame
         }
+    }
+
+    float cameraZoom() { return g_zoomOut.load(std::memory_order_relaxed); }
+    bool hudP2Pass() { return g_barPass2; }
+    bool barLayout(bool p2, float &ax, float &ay, float &scale, float &dx)
+    {
+        if (!g_extSeen || !g_p2 || !isGene(g_p2))
+            return false;
+        ax = g_ext[0];
+        ay = g_ext[3];
+        scale = kBarScale;
+        dx = p2 ? (g_ext[1] - g_ext[0]) * kBarScale + kBarGap : 0.0f;
+        return true;
+    }
+
+    void noteBarExtent(float x0, float x1, float y0, float y1)
+    {
+        g_extNow[0] = std::min(g_extNow[0], x0);
+        g_extNow[1] = std::max(g_extNow[1], x1);
+        g_extNow[2] = std::min(g_extNow[2], y0);
+        g_extNow[3] = std::max(g_extNow[3], y1);
     }
 
     void testPad2(ps2x::iop::PadInputState &state)
@@ -312,6 +492,9 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_before_move", &beforeMove);
         ps2xRegisterHostHook("km_coop_after_move", &afterMove);
         ps2xRegisterHostHook("km_coop_pad_rec", &padRecP2);
+        ps2xRegisterHostHook("km_coop_camera_begin", &cameraBegin);
+        ps2xRegisterHostHook("km_coop_camera_end", &cameraEnd);
+        ps2xRegisterHostHook("km_coop_plbar", &secondBar);
         const char *v = std::getenv("KAMITE_COOP");
         const bool on = g_ram && v && *v && *v != '0';
         ps2xSetPatchFlag("coop", on);

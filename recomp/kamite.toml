@@ -58,6 +58,18 @@ flag = "coop"
 address = "0x0031AF28"
 hook = "km_coop_pad_rec"
 flag = "coop"
+[[patches.hooks]] # cCamManager_update entry: the shared camera (P1's position = the players' midpoint)
+address = "0x00138FC8"
+hook = "km_coop_camera_begin"
+flag = "coop"
+[[patches.hooks]] # cCamManager_update, where both exits meet (ld ra): P1's position back
+address = "0x00139004"
+hook = "km_coop_camera_end"
+flag = "coop"
+[[patches.hooks]] # cCockPlBar trans, after its region end (0x143464), s4 = the bar: player 2's bar
+address = "0x00143468"
+hook = "km_coop_plbar"
+flag = "coop"
 [[patches.hooks]] # func_0031C4E0 epilogue (both branches; the hook skips the title room): make player 2
 address = "0x0031C5A0"
 hook = "km_coop_spawn"
