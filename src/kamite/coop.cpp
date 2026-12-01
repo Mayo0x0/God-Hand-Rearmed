@@ -10,6 +10,9 @@
 //   with pad 2. Enemies still target P1 (playerObj outside P2's move).
 #include "kamite/coop.h"
 
+#include "kamite/debug_tools.h"
+#include "kamite/paths.h"
+
 #include "kamite/game_layout.h"
 #include "kamite/log.h"
 #include "runtime/ee_scheduler.h"
@@ -21,7 +24,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <string>
+#include <vector>
 #include <unordered_map>
 
 namespace kamite::coop
@@ -47,6 +55,8 @@ namespace kamite::coop
         constexpr uint32_t kPadRecSize = 0x88u;
 
         uint8_t *g_ram = nullptr;
+        bool g_on = false; // KAMITE_COOP
+        bool g_wantP2 = true; // L3+R3 on controller 2 toggles player 2 (toggleP2)
         uint32_t g_lastEndPc = 0, g_lastRa = 0; // where the last callGuest ended, and $ra then (diagnostics)
         uint8_t g_p2Rec[kPadRecSize] = {}; // P2's pad record between frames (host side; swapped into GameWork+0x178)
         uint32_t g_p2 = 0;       // P2's object (guest address), 0 = none
@@ -57,6 +67,13 @@ namespace kamite::coop
         bool g_extSeen = false;
         uint32_t g_p1 = 0;       // P1 while P2 moves
         bool g_swapped = false;
+        // Player 2 leads: while his Gene is in the roulette and the move it starts, he is "the player" (playerObj) for
+        // the whole frame - the wheel, the action button that carries out the pick, the cast and its camera all follow
+        // it - and P1 is the player only for his own move. The pick starts its move in a phase of its own (0x23, 0x1D...,
+        // cases coop44/45); leading ends when P2's Gene leaves that phase (or after 30 s, or when he is down).
+        bool g_leads = false;
+        uint32_t g_leadP1 = 0, g_leadMoves = 0;
+        uint8_t g_leadPhase = 0; // the phase the pick started (0: still in the wheel)
         uint32_t g_moves = 0;
 
         uint32_t rd32(uint32_t a) { uint32_t v; std::memcpy(&v, g_ram + (a & PS2_RAM_MASK), 4); return v; }
@@ -65,6 +82,12 @@ namespace kamite::coop
         float rdf(uint32_t a) { float v; std::memcpy(&v, g_ram + (a & PS2_RAM_MASK), 4); return v; }
 
         bool isGene(uint32_t obj) { return obj && rd32(obj + kVtablePtr) == kGeneVtable; }
+
+        // Defined with player 2's data and menus further down.
+        void menuFrame();
+        void initP2Data();
+        int setLive(int who);
+        void fullVitalIfDead();
 
         // A guest function run to its end on a copy of the registers; returns $v0. Unlike buck_breaker's callGuest it
         // keeps dispatching as the EE scheduler does (lookupFunction(pc), call, again): a computed jump the generated
@@ -157,6 +180,7 @@ namespace kamite::coop
             callGuest(rdram, ctx, runtime, kPadRecUpdate,
                       {GPR_U32(ctx, 17), work::kAddress + kPadRec, work::kAddress + kPadBlock});
             swapRec();
+            menuFrame();
         }
 
         // `who` beside `anchor`: the anchor's position (getPos, slot 0x68) + 1.5 m on x, through who's setPos (slot
@@ -182,6 +206,8 @@ namespace kamite::coop
         {
             const uint32_t p1 = rd32(kPlayerObj);
             g_p2 = 0;
+            if (!g_wantP2) // sent away with L3+R3 on controller 2: stays away until called back
+                return;
             if (static_cast<uint16_t>(rd32(work::kAddress + work::kRoom)) == work::kTitleRoom || !isGene(p1))
                 return;
             // Gene's allocator (AllocAndInitSystem_312F00) refuses while GAMEWORK_PLAYER_READY is set: one player.
@@ -196,7 +222,11 @@ namespace kamite::coop
                                   << ", object lists have room: " << room);
                 return;
             }
+            initP2Data();
+            fullVitalIfDead();
+            const int was = setLive(2); // his initial reads hp and max from the record
             const uint32_t ok = callVirtual(rdram, ctx, runtime, p2, 0x40u, {}); // vt->initial
+            setLive(was);
             wr32(kPlayerObj, p1);                                                    // initial made P2 "the player"
             if (!ok || !isGene(p2))
             {
@@ -263,25 +293,61 @@ namespace kamite::coop
         float g_zoom = 1.0f;
         std::atomic<float> g_zoomOut{1.0f}; // read by camera.cpp's orbit hook (game thread)
 
+
+        // Camera modes, cycled by Select on controller 2 in play (menuFrame): 0 centre (the midpoint, zoom with the
+        // players' separation), 1 overview (further out and higher), 2 side view (looking across the line between the
+        // players, fighting-game style; eased, keeps the side nearer the current view).
+        constexpr int kCamModes = 3;
+        constexpr const char *kCamModeNames[kCamModes] = {"centre", "overview", "side view"};
+        constexpr float kOverviewZoom = 1.6f, kOverviewPitch = 0.35f; // extra distance factor; extra pitch (radians, ~20 deg)
+        int g_camMode = 0;
+        float g_lineX = 0.0f, g_lineZ = 0.0f; // P1 -> P2 on the floor, before the camera's midpoint trick
+        float g_sideYaw = 0.0f;               // the side view's eased camera yaw (Gene's convention)
+        bool g_sideInit = false;
+        constexpr uint32_t kPlCamera = 0x463050u; // D_00463050: the cPlCamera (look +0x200, eye +0x210)
+        uint8_t g_eyeSaved[16] = {};              // the game's eye while the side view's turned one is in place
+        bool g_eyeTurned = false;
+        float g_pitchOut = 0.0f;              // extra pitch for camera.cpp (eased)
+
+        float wrapPi(float a)
+        {
+            while (a > 3.14159265f)
+                a -= 6.28318531f;
+            while (a < -3.14159265f)
+                a += 6.28318531f;
+            return a;
+        }
+
         void cameraBegin(uint8_t *, R5900Context *, PS2Runtime *)
         {
             g_camPos = 0;
             const uint32_t p1 = rd32(kPlayerObj);
-            if (!g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped || g_retargeted)
+            if (!g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped || g_retargeted || g_leads)
             {
                 g_zoomOut.store(1.0f, std::memory_order_relaxed);
+                g_pitchOut = 0.0f;
+                g_sideInit = false;
                 return;
             }
             const uint32_t a = rd32(p1 + 0xF0u), b = rd32(g_p2 + 0xF0u);
+            g_lineX = rdf(b) - rdf(a);
+            g_lineZ = rdf(b + 8u) - rdf(a + 8u);
             const float sep = std::sqrt(dist2(p1, g_p2));
-            const float want = std::min(kZoomMax, 1.0f + std::max(0.0f, sep - kZoomFrom) * kZoomPerM);
+            float want = std::min(kZoomMax, 1.0f + std::max(0.0f, sep - kZoomFrom) * kZoomPerM);
+            if (g_camMode == 1)
+                want *= kOverviewZoom;
+            g_pitchOut += ((g_camMode == 1 ? kOverviewPitch : 0.0f) - g_pitchOut) * 0.1f;
             g_zoom += (want - g_zoom) * 0.1f; // the camera's own easing rate (its fov eases by 0.1 a frame)
             g_zoomOut.store(g_zoom, std::memory_order_relaxed);
             std::memcpy(g_camSaved, g_ram + (a & PS2_RAM_MASK), 16);
-            for (uint32_t i = 0; i < 3u; ++i)
+            // Side view, after the camera's update (cameraEnd): its eye turned about its look point so that it looks
+            // across the line between the players. The game's own eye is put back here first, so the camera's own
+            // easing never sees the turn. (Turning P1's facing or matrix for the update did not move the camera: it keeps
+            // its own heading.)
+            if (g_eyeTurned)
             {
-                const float m = (rdf(a + 4u * i) + rdf(b + 4u * i)) * 0.5f;
-                std::memcpy(g_ram + ((a + 4u * i) & PS2_RAM_MASK), &m, 4);
+                std::memcpy(g_ram + ((kPlCamera + 0x210u) & PS2_RAM_MASK), g_eyeSaved, 16);
+                g_eyeTurned = false;
             }
             g_camPos = a;
         }
@@ -291,14 +357,293 @@ namespace kamite::coop
             if (!g_camPos)
                 return;
             std::memcpy(g_ram + (g_camPos & PS2_RAM_MASK), g_camSaved, 16);
+            if (g_camMode != 2)
+                return;
+            const uint32_t look = kPlCamera + 0x200u, eye = kPlCamera + 0x210u;
+            const float vx = rdf(look) - rdf(eye), vz = rdf(look + 8u) - rdf(eye + 8u);
+            if (vx * vx + vz * vz < 0.01f)
+                return;
+            const float viewYaw = std::atan2(vx, vz); // yaw = atan2(x, z), as Gene's
+            if (!g_sideInit)
+            {
+                g_sideYaw = viewYaw;
+                g_sideInit = true;
+            }
+            if (g_lineX * g_lineX + g_lineZ * g_lineZ > 1.0f) // closer than 1 m the line's direction is noise
+            {
+                const float lineYaw = std::atan2(g_lineX, g_lineZ);
+                const float s1 = wrapPi(lineYaw + 1.5707963f), s2 = wrapPi(lineYaw - 1.5707963f);
+                const float target = std::fabs(wrapPi(s1 - g_sideYaw)) <= std::fabs(wrapPi(s2 - g_sideYaw)) ? s1 : s2;
+                g_sideYaw = wrapPi(g_sideYaw + wrapPi(target - g_sideYaw) * 0.08f);
+            }
+            const float d = wrapPi(g_sideYaw - viewYaw), c = std::cos(d), s = std::sin(d);
+            const float nx = vx * c + vz * s, nz = vz * c - vx * s; // the view turned by d
+            std::memcpy(g_eyeSaved, g_ram + (eye & PS2_RAM_MASK), 16);
+            const float ex = rdf(look) - nx, ez = rdf(look + 8u) - nz;
+            std::memcpy(g_ram + (eye & PS2_RAM_MASK), &ex, 4);
+            std::memcpy(g_ram + ((eye + 8u) & PS2_RAM_MASK), &ez, 4);
+            g_eyeTurned = true;
             g_camPos = 0;
         }
 
         // Gene's move writes his hp into the save data every frame (func_00108AB0 0x10988C: cCoreSave_setVital, data +0x84;
         // max +0x80), which the HUD and the continue screen read. Around P2's move it is put back, so it stays P1's.
         constexpr uint32_t kCoreSave = 0x569B70u; // D_00569B70: cCoreSave, +0 -> the save data
-        uint32_t g_vitalSaved[2] = {};
         uint32_t coreData() { return rd32(kCoreSave); }
+        uint32_t player1() { return g_leads ? g_leadP1 : rd32(kPlayerObj); } // P1's Gene, also while P2 leads
+
+        // ---- Player 2's own player data --------------------------------------------------------------------------------
+        // The save record (cCoreSave.h) keeps the player's things beside the story's. These fields are each player's own;
+        // P2's live in g_p2Data (at their record offsets) and are put into the record while it is P2's turn: his move,
+        // his bar, a menu he controls. Everything else (story flags, stage items, spawn, casino tickets...) is shared.
+        //   0x020 gold | 0x070 upgradeLv[4], vitalMax, vital | 0x08A comboST | 0x098 reelSlot[10] | 0x0A8 godItem[6]
+        //   0x0B0 skill[0x80], godReel, stock[0x20], vitalItemNum, tensionItemNum, reelItemNum | 0x1B0 combo[6]
+        struct Range
+        {
+            uint32_t from, size;
+        };
+        constexpr Range kPlayerFields[] = {{0x20u, 4u},   {0x70u, 0x18u}, {0x8Au, 1u},     {0x98u, 10u},
+                                           {0xA8u, 6u},   {0xB0u, 0xA7u}, {0x1B0u, 0xD8u}};
+        constexpr uint32_t kDataEnd = 0x288u;
+        uint8_t g_p2Data[kDataEnd] = {}; // the fields of whichever player is not in the record
+        bool g_p2DataReady = false;
+        int g_live = 1;                  // whose fields are in the record now
+
+        void swapFields(uint32_t data)
+        {
+            for (const Range &r : kPlayerFields)
+            {
+                uint8_t tmp[0xD8];
+                uint8_t *live = g_ram + ((data + r.from) & PS2_RAM_MASK);
+                std::memcpy(tmp, live, r.size);
+                std::memcpy(live, g_p2Data + r.from, r.size);
+                std::memcpy(g_p2Data + r.from, tmp, r.size);
+            }
+        }
+
+        // The 6 orb slots (godItem, +0xA8) and the slot count (+0x156): "a b c d e f /n", from guest or host memory.
+        std::string orbs(uint32_t guest, const uint8_t *host)
+        {
+            if (!guest && !host)
+                return "-";
+            std::ostringstream s;
+            for (uint32_t i = 0; i < 6u; ++i)
+                s << int(host ? host[i] : g_ram[(guest + i) & PS2_RAM_MASK]) << (i < 5u ? "," : "");
+            s << "/" << int(host ? host[0x156 - 0xA8] : g_ram[(guest + 0x156u - 0xA8u) & PS2_RAM_MASK]);
+            return s.str();
+        }
+
+        // Make `who`'s fields the record's; returns whose they were (to put back).
+        int setLive(int who)
+        {
+            const int was = g_live;
+            const uint32_t data = coreData();
+            if (who != g_live && data && g_p2DataReady)
+            {
+                swapFields(data);
+                g_live = who;
+            }
+            return was;
+        }
+
+        std::filesystem::path p2DataPath() { return paths::home() / "coop_p2.dat"; }
+
+        // P2's fields to coop_p2.dat (with P1's in the record), so his purchases outlive the session. The game's own
+        // saves keep P1's only.
+        void saveP2Data()
+        {
+            if (!g_p2DataReady || g_live != 1)
+                return;
+            std::ofstream out(p2DataPath(), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(g_p2Data), kDataEnd);
+        }
+
+        // First player 2 of the session: his fields from coop_p2.dat, or a copy of P1's (a fresh P2 starts as P1 is).
+        void initP2Data()
+        {
+            if (g_p2DataReady || !coreData())
+                return;
+            const uint32_t data = coreData();
+            std::ifstream in(p2DataPath(), std::ios::binary);
+            uint8_t file[kDataEnd];
+            if (in && in.read(reinterpret_cast<char *>(file), kDataEnd) && in.gcount() == kDataEnd)
+            {
+                std::memcpy(g_p2Data, file, kDataEnd);
+                std::memcpy(g_p2Data + 0x84u, g_p2Data + 0x80u, 4); // a new session starts with full vital (the file keeps the last)
+                KM_INFO(Game, "coop: player 2's data from " << p2DataPath().string());
+            }
+            else
+            {
+                for (const Range &r : kPlayerFields)
+                    std::memcpy(g_p2Data + r.from, g_ram + ((data + r.from) & PS2_RAM_MASK), r.size);
+                KM_INFO(Game, "coop: player 2's data starts as a copy of player 1's");
+            }
+            g_p2DataReady = true;
+            g_live = 1;
+        }
+
+        // P2 dead last time (a continue): back to full vital, as the game gives P1.
+        void fullVitalIfDead()
+        {
+            int32_t vital;
+            std::memcpy(&vital, g_p2Data + 0x84u, 4);
+            if (g_p2DataReady && g_live == 1 && vital <= 0)
+                std::memcpy(g_p2Data + 0x84u, g_p2Data + 0x80u, 4);
+        }
+
+        // cCoreSave_addGold (0x1FA750, a0 = the cCoreSave, a1 = the amount): money picked up goes to both wallets (the
+        // record's and the other player's); the casino's and the coliseum's payouts only to the player playing them.
+        void addGoldBoth(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            if (!g_p2DataReady)
+                return;
+            const uint32_t ra = GPR_U32(ctx, 31);
+            if ((ra >= 0x1D0000u && ra < 0x1EA000u) || (ra >= 0x1EF180u && ra < 0x1EF800u))
+                return; // BlackJack, Poker, slots, bet screens (0x1D0000..0x1E9FFF); ColiseumBattle_StepResult
+            const int32_t amount = static_cast<int32_t>(GPR_U32(ctx, 5));
+            if (amount <= 0)
+                return;
+            int32_t gold;
+            std::memcpy(&gold, g_p2Data + 0x20u, 4);
+            gold = std::min<int32_t>(999999, gold + amount); // CORESAVE_GOLD_MAX
+            std::memcpy(g_p2Data + 0x20u, &gold, 4);
+        }
+
+        // ---- The roulette for player 2 -----------------------------------------------------------------------------------
+        // Gene's roulette state builds the wheel's list (func_00125048) in his own move, but the wheel (cCockRoulette move,
+        // func_00145238) is a cockpit widget: it runs after the moves with P1's pad and data. Whoever built the list last
+        // owns the wheel; for P2 its move runs with his pad, his data and him as "the player".
+        // shortcut: one wheel for both; if both players open it at once the last one owns it.
+        bool g_rouletteP2 = false;
+        bool g_rouletteSwapped = false;
+        int g_rouletteLive = 1;
+        uint32_t g_roulettePlayer = 0;
+
+        void rouletteList(uint8_t *, R5900Context *, PS2Runtime *) { g_rouletteP2 = g_swapped; }
+
+        void rouletteBegin(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (!g_rouletteP2 || g_rouletteSwapped || !g_p2 || !isGene(g_p2) || g_swapped)
+                return;
+            g_rouletteLive = setLive(2);
+            swapPads();
+            g_roulettePlayer = rd32(kPlayerObj);
+            wr32(kPlayerObj, g_p2);
+            g_rouletteSwapped = true;
+        }
+
+        void rouletteEnd(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (!g_rouletteSwapped)
+                return;
+            wr32(kPlayerObj, g_roulettePlayer);
+            swapPads();
+            setLive(g_rouletteLive);
+            g_rouletteSwapped = false;
+        }
+
+        // The roulette's pick is carried out by the action-button update (func_001F7360, from cScenario_moveFrame after
+        // the moves): its unit asks "the player" (Getplayer, playerObj) whether he can take it and reads player 1's
+        // command word (GameWork +0x1A0). While P2's Gene is in the roulette (phase 0x2B) that update runs with him as
+        // the player, his pad and his data, so his pick fires for him (case coop39: P2 reached the same end state as P1
+        // and nothing started).
+        // shortcut: P1's own button prompts (e.g. a Suplex) in those frames see P2; fine while P2's wheel is up.
+        bool g_actionSwapped = false;
+        int g_actionLive = 1;
+        uint32_t g_actionPlayer = 0;
+
+        void actionBegin(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (g_actionSwapped || g_swapped || g_retargeted || g_rouletteSwapped || !g_p2 || !isGene(g_p2))
+                return;
+            const uint8_t *g = g_ram + (g_p2 & PS2_RAM_MASK);
+            if (g[0x2F4] != 0 || g[0x2F5] != 0x2B)
+                return;
+            g_actionLive = setLive(2);
+            swapPads();
+            g_actionPlayer = rd32(kPlayerObj);
+            wr32(kPlayerObj, g_p2);
+            g_actionSwapped = true;
+        }
+
+        void actionEnd(uint8_t *, R5900Context *, PS2Runtime *)
+        {
+            if (!g_actionSwapped)
+                return;
+            wr32(kPlayerObj, g_actionPlayer);
+            swapPads();
+            setLive(g_actionLive);
+            g_actionSwapped = false;
+        }
+
+        // ---- Menus for player 2 -----------------------------------------------------------------------------------------
+        // The game's menus (pause menu with the techniques screen and the options, shops: cSubScr screens) read player 1's
+        // pad and the record. Start on controller 2 in play opens the pause menu for player 2; Select on controller 2
+        // while a screen is open hands it to player 2 or back. While player 2 has it, his fields are the record's and his
+        // pad is put into player 1's pad slots (block GameWork+0x00, record +0x178) after the pad routine each frame.
+        constexpr uint32_t kSubScrPtr = 0x3BD930u, kSubScrKind = 0x48u; // game_layout SubScr: the open screen, -1 = none
+        constexpr uint32_t kBtnStart = 0x800u, kBtnSelect = 0x100u;     // pad words: byte 2 << 8 | byte 3, active high
+        bool g_menuP2 = false;
+        int g_wantMenu = 0; // frames left for a Start from controller 2 to open the menu
+
+        bool screenOpen()
+        {
+            const uint32_t s = rd32(kSubScrPtr);
+            return s && static_cast<int32_t>(rd32(s + kSubScrKind)) != -1;
+        }
+
+        void giveMenu(bool p2)
+        {
+            if (p2 == g_menuP2)
+                return;
+            g_menuP2 = p2;
+            setLive(p2 ? 2 : 1);
+            if (!p2)
+                saveP2Data();
+            KM_INFO(Game, "coop: the menu is player " << (p2 ? 2 : 1) << "'s");
+        }
+
+        // Player 2's pad (this frame's block and record) into player 1's slots.
+        void padP2IntoP1()
+        {
+            uint8_t *gw = g_ram + (work::kAddress & PS2_RAM_MASK);
+            std::memcpy(gw, gw + kPadBlock, kPadBlock);
+            std::memcpy(gw + kPadRec, g_p2Rec, kPadRecSize);
+        }
+
+        void menuFrame()
+        {
+            const uint32_t pressed2 = rd32(work::kAddress + kPadBlock + 0x08u); // the pad-2 block's pressed bits
+            if (!screenOpen())
+            {
+                if (g_menuP2)
+                    giveMenu(false);
+                if (g_wantMenu > 0)
+                    --g_wantMenu;
+                if (g_p2 && (pressed2 & kBtnSelect))
+                {
+                    g_camMode = (g_camMode + 1) % kCamModes;
+                    g_sideInit = false;
+                    KM_INFO(Game, "coop: camera " << kCamModeNames[g_camMode]);
+                }
+                if (g_p2 && (pressed2 & kBtnStart))
+                {
+                    padP2IntoP1(); // the game sees controller 2's Start as player 1's: it opens the pause menu
+                    g_wantMenu = 15;
+                }
+                return;
+            }
+            if (g_wantMenu > 0)
+            {
+                g_wantMenu = 0;
+                giveMenu(true);
+            }
+            else if (pressed2 & kBtnSelect)
+                giveMenu(!g_menuP2);
+            if (g_menuP2)
+                padP2IntoP1();
+        }
+
 
         // Player 2's bar: the game's own cCockPlBar, run a second time right after P1's is drawn (hook at 0x143468, s4 =
         // the bar): its move (func_00142060: eases the shown hp, sets the gauge entries) and its trans (func_001430E8:
@@ -336,9 +681,9 @@ namespace kamite::coop
                 std::memcpy(g_p2Bar, g_ram + ((bar + kBarStateFrom) & PS2_RAM_MASK), kBarStateSize);
                 g_p2BarOf = bar;
             }
-            const uint32_t saved[2] = {rd32(data + 0x80u), rd32(data + 0x84u)};
-            wr32(data + 0x80u, static_cast<uint32_t>(static_cast<int32_t>(rd16s(g_p2 + 0x548u))));
-            wr32(data + 0x84u, static_cast<uint32_t>(static_cast<int32_t>(std::max<int16_t>(0, hp(g_p2)))));
+            const int was = setLive(2);
+            const uint32_t player = rd32(kPlayerObj);
+            wr32(kPlayerObj, g_p2); // his tension and roulette orbs: the bar reads them from "the player"
             if (g_extNow[0] < g_extNow[1])
             {
                 std::memcpy(g_ext, g_extNow, sizeof(g_ext));
@@ -357,8 +702,8 @@ namespace kamite::coop
             g_p2Shown = rd32(bar + 0x94u); // the hp P2's bar read (move: sw v0,0x94 after getVital)
             swapBarState(bar);
             g_p1Shown = rd32(bar + 0x94u);
-            wr32(data + 0x80u, saved[0]);
-            wr32(data + 0x84u, saved[1]);
+            wr32(kPlayerObj, player);
+            setLive(was);
         }
 
         // Both bars side by side: hud_layout reports each frame's extent of P1's bar (as drawn by the game, before this
@@ -367,12 +712,18 @@ namespace kamite::coop
         constexpr float kBarScale = 0.62f, kBarGap = 6.0f;
 
         // MoveObj 0x30F15C: $a1 = the object about to move.
+        int g_liveBefore = 1;  // whose data was live before a Gene's move
+        bool g_p1Moving = false;
         void beforeMove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t obj = GPR_U32(ctx, 5);
+            if (g_rouletteSwapped) // safety: a wheel pass that never reached its end hook
+                rouletteEnd(rdram, ctx, runtime);
+            if (g_actionSwapped)
+                actionEnd(rdram, ctx, runtime);
             if (!g_p2 || !isGene(g_p2))
                 return;
-            const uint32_t p1 = rd32(kPlayerObj);
+            const uint32_t p1 = player1();
             if (obj == g_p2)
             {
                 // Leash: further apart than the shared camera can show, P2 comes back beside P1 (P1 leads: doors,
@@ -383,25 +734,54 @@ namespace kamite::coop
                     KM_INFO(Game, "coop: leash, player 2 brought back beside player 1");
                 }
                 g_p1 = p1;
-                if (const uint32_t data = coreData())
-                {
-                    g_vitalSaved[0] = rd32(data + 0x80u);
-                    g_vitalSaved[1] = rd32(data + 0x84u);
-                }
+                g_liveBefore = setLive(2); // his techniques, combos, hp: Gene's move reads and writes them in the record
                 swapPads();
                 wr32(kPlayerObj, g_p2);
                 g_swapped = true;
                 return;
             }
+            if (obj == p1)
+            {
+                g_liveBefore = setLive(1); // P1 moves with his own (a menu of P2's may be open)
+                g_p1Moving = true;
+                if (g_leads)
+                    wr32(kPlayerObj, p1);
+                return;
+            }
             if (!isGene(p1) || !isEnemy(obj))
                 return;
             ++g_enemies;
-            if (chooseTarget(obj, p1) != g_p2)
+            const uint32_t target = chooseTarget(obj, p1);
+            if (target == g_p2)
+                ++g_onP2;
+            if (target == rd32(kPlayerObj))
                 return;
-            ++g_onP2;
-            g_p1 = p1;
-            wr32(kPlayerObj, g_p2);
+            g_p1 = rd32(kPlayerObj); // put back after: P1, or P2 while he leads
+            wr32(kPlayerObj, target);
             g_retargeted = true;
+        }
+
+        // Diagnostics: a Gene in the roulette (phase 0x2B), logged when its state changes.
+        void logRoulette(uint32_t obj, int who)
+        {
+            static uint64_t was[3] = {};
+            const uint8_t *g = g_ram + (obj & PS2_RAM_MASK);
+            static int after[3] = {};
+            if (g[0x2F5] == 0x2B)
+                after[who] = 45; // and 1.5 s after it: what the pick started
+            else if (after[who] > 0)
+                --after[who];
+            else
+                return;
+            const uint64_t now = uint64_t(g[0x2F4]) | uint64_t(g[0x2F5]) << 8 | uint64_t(g[0x2F6]) << 16 |
+                                 uint64_t(rd32(obj + 0x15B8u) & 0xFF) << 24 | uint64_t(rd32(obj + 0x15F4u)) << 32;
+            if (now == was[who])
+                return;
+            was[who] = now;
+            KM_INFO(Game, "coop: p" << who << " roulette mode " << int(g[0x2F4]) << " phase 0x" << std::hex << int(g[0x2F5])
+                                    << std::dec << " step " << int(g[0x2F6]) << " picked " << rd32(obj + 0x15B8u) << " timer "
+                                    << rd32(obj + 0x15B0u) << " 15F4 0x" << std::hex << rd32(obj + 0x15F4u) << " 15BC "
+                                    << rd32(obj + 0x15BCu) << " 165C 0x" << rd32(obj + 0x165Cu));
         }
 
         // MoveObj 0x30F170: $a0 = the object that just moved.
@@ -413,16 +793,41 @@ namespace kamite::coop
                 g_retargeted = false;
                 return;
             }
+            if (g_p1Moving)
+            {
+                logRoulette(rd32(kPlayerObj), 1);
+                setLive(g_liveBefore);
+                g_p1Moving = false;
+                if (g_leads)
+                    wr32(kPlayerObj, g_p2);
+                return;
+            }
             if (!g_swapped)
                 return;
-            swapPads();
-            wr32(kPlayerObj, g_p1);
-            g_swapped = false;
-            if (const uint32_t data = coreData())
+            logRoulette(g_p2, 2);
             {
-                wr32(data + 0x80u, g_vitalSaved[0]);
-                wr32(data + 0x84u, g_vitalSaved[1]);
+                const uint8_t *g = g_ram + (g_p2 & PS2_RAM_MASK);
+                const bool roulette = g[0x2F4] == 0 && g[0x2F5] == 0x2B;
+                if (roulette && !g_leads)
+                {
+                    g_leads = true;
+                    g_leadP1 = g_p1;
+                    g_leadMoves = 0;
+                    g_leadPhase = 0;
+                    KM_INFO(Game, "coop: player 2 leads (his roulette)");
+                }
+                else if (g_leads && !roulette && g_leadPhase == 0 && g[0x2F4] == 0)
+                    g_leadPhase = g[0x2F5]; // the pick's move (or back to idle: then it ends next move)
+                else if (g_leads && ((!roulette && g[0x2F5] != g_leadPhase) || g[0x2F4] != 0 || ++g_leadMoves > 900u || hp(g_p2) <= 0))
+                {
+                    g_leads = false;
+                    KM_INFO(Game, "coop: player 1 leads again");
+                }
             }
+            swapPads();
+            wr32(kPlayerObj, g_leads ? g_p2 : g_p1);
+            g_swapped = false;
+            setLive(g_liveBefore);
             if ((++g_moves % 75u) == 1u) // every 2.5 s at 30 FPS: evidence for the headless test
             {
                 const auto pos = [](uint32_t obj) {
@@ -438,7 +843,14 @@ namespace kamite::coop
                                             << " pad2 held 0x" << std::hex << rd32(work::kAddress + kPadBlock)
                                             << std::dec << " | hp p1 " << hp(g_p1) << "/" << rd16s(g_p1 + 0x548u)
                                             << " p2 " << hp(g_p2) << "/" << rd16s(g_p2 + 0x548u)
-                                            << " | enemies " << g_enemies << " on p2 " << g_onP2 << " | zoom " << g_zoom << " | save hp " << (coreData() ? int(rd32(coreData() + 0x84u)) : -1)
+                                            << " | enemies " << g_enemies << " on p2 " << g_onP2 << " | cam " << kCamModeNames[g_camMode] << " zoom " << g_zoom << " pitch+ " << g_pitchOut
+                                            << " side " << g_sideYaw
+                                            << " view " << std::atan2(rdf(0x463050u + 0x200u) - rdf(0x463050u + 0x210u),
+                                                                       rdf(0x463050u + 0x208u) - rdf(0x463050u + 0x218u))
+                                            << " line " << std::atan2(g_lineX, g_lineZ) << " | save hp " << (coreData() ? int(rd32(coreData() + 0x84u)) : -1)
+                                            << " gold live " << (coreData() ? int(rd32(coreData() + 0x20u)) : -1) << " other "
+                                            << [] { int32_t g; std::memcpy(&g, g_p2Data + 0x20u, 4); return g; }() << " live p" << g_live << " orbs rec " << orbs(coreData() ? rd32(kCoreSave) + 0xA8u : 0u, nullptr)
+                                            << " other " << orbs(0u, g_p2Data + 0xA8u)
                                             << " p2 bars " << g_bars << " shown p1 " << g_p1Shown << " p2 " << g_p2Shown
                                             << " bar ext " << g_ext[0] << ".." << g_ext[1] << " x " << g_ext[2] << ".." << g_ext[3]);
             }
@@ -447,6 +859,9 @@ namespace kamite::coop
     }
 
     float cameraZoom() { return g_zoomOut.load(std::memory_order_relaxed); }
+
+    float cameraPitchAdd() { return g_p2 ? g_pitchOut : 0.0f; }
+
     bool hudP2Pass() { return g_barPass2; }
     bool barLayout(bool p2, float &ax, float &ay, float &scale, float &dx)
     {
@@ -472,7 +887,40 @@ namespace kamite::coop
         static const bool on = [] { const char *v = std::getenv("KAMITE_COOP_TEST_P2"); return v && *v && *v != '0'; }();
         if (!on)
             return;
+        static const bool menu = [] { const char *v = std::getenv("KAMITE_COOP_TEST_P2"); return v && std::string(v) == "menu"; }();
         static std::atomic<uint32_t> polls{0};
+        static const bool cam = [] { const char *v = std::getenv("KAMITE_COOP_TEST_P2"); return v && std::string(v) == "cam"; }();
+        if (cam) // Select every 20 s: the next camera mode
+        {
+            const uint32_t m = polls.fetch_add(1u) % 1200u;
+            state = {};
+            state.connected = true;
+            if (m < 6u)
+                state.buttons = 0x0001u; // Select
+            return;
+        }
+        static const std::string mode = [] { const char *v = std::getenv("KAMITE_COOP_TEST_P2"); return std::string(v ? v : ""); }();
+        if (mode == "toggle" || mode == "roulette")
+        {
+            // toggle: L3+R3 every 20 s. roulette: R1 every 20 s (opens the wheel), Cross 1 s later (picks).
+            const uint32_t m = polls.fetch_add(1u) % 1200u;
+            state = {};
+            state.connected = true;
+            if (m < 6u)
+                state.buttons = mode == "toggle" ? 0x0006u : 0x0800u; // L3+R3 / R1
+            else if (mode == "roulette" && m >= 60u && m < 66u)
+                state.buttons = 0x4000u; // Cross (the roulette's OK with western buttons)
+            return;
+        }
+        if (menu) // Start every 10 s: opens the pause menu, the next one closes it
+        {
+            const uint32_t m = polls.fetch_add(1u) % 600u;
+            state = {};
+            state.connected = true;
+            if (m < 6u)
+                state.buttons = 0x0008u; // Start (active high, wire = ~buttons)
+            return;
+        }
         const uint32_t t = polls.fetch_add(1u) % 120u; // one poll a vblank: a 2 s loop
         state = {};
         state.connected = true;
@@ -482,6 +930,158 @@ namespace kamite::coop
         {
             state.buttons = 0x8000u; // Square (active high; the DS2 wire is ~buttons)
             state.pressure[static_cast<size_t>(ps2x::iop::PadPressure::Square)] = 0xFFu;
+        }
+    }
+
+
+    // Is obj still in the game's object list (D_00754C30: -> PtrVec {+4 begin, +8 end})? A room change tears the
+    // objects down: player 2 goes with them and is made again at the next stage start (spawnP2).
+    namespace
+    {
+        bool inObjectList(uint32_t obj)
+        {
+            const uint32_t vec = rd32(0x754C30u);
+            if (!vec)
+                return false;
+            const uint32_t begin = rd32(vec + 4u), end = rd32(vec + 8u);
+            if (end < begin || end - begin > 0x4000u)
+                return false;
+            for (uint32_t it = begin; it < end; it += 4u)
+                if (rd32(it) == obj)
+                    return true;
+            return false;
+        }
+
+        // KAMITE_COOP_TEST_JUMP=frame:room:index,... (game frames since boot, room in hex): forced room jumps through
+        // debug_tools (the game's own door jump), for headless tests of room changes and cutscenes. A jump the game
+        // refuses (Gene not in play) is tried again each frame.
+        struct TestJump
+        {
+            uint32_t frame;
+            uint16_t room;
+            uint8_t index;
+        };
+        std::vector<TestJump> g_jumps;
+        uint32_t g_frame = 0;
+    }
+
+    namespace
+    {
+        // L3+R3 on controller 2 (or KAMITE_COOP_TEST_TOGGLE=frame,frame,...): player 2 leaves or comes back mid-game.
+        // Leaving: his data (techniques, money, vital...) to coop_p2.dat and his Gene released the way the game
+        // releases objects (ReleaseObj: the class's release, then flagged; MoveObj skips it, the list drops it).
+        // Coming back: made as at a room's setup, beside player 1, with his saved vital.
+        constexpr uint32_t kReleaseObj = 0x312708u, kBtnL3 = 0x200u, kBtnR3 = 0x400u;
+        bool g_comboHeld = false;
+        std::vector<uint32_t> g_testToggles;
+
+        void toggleP2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (screenOpen() || g_swapped || g_retargeted || g_rouletteSwapped || g_leads)
+                return;
+            if (g_p2)
+            {
+                g_wantP2 = false;
+                giveMenu(false);
+                g_rouletteP2 = false;
+                setLive(1);
+                saveP2Data();
+                const uint32_t player = rd32(kPlayerObj), flags = rd32(kPlayerFlags);
+                callGuest(rdram, ctx, runtime, kReleaseObj, {g_p2});
+                wr32(kPlayerObj, player); // Gene's release may forget "the player" and its ready flag: P1 stays
+                wr32(kPlayerFlags, flags);
+                g_p2 = 0;
+                g_p2BarOf = 0;
+                g_target.clear();
+                KM_INFO(Game, "coop: player 2 left (data saved)");
+                return;
+            }
+            g_wantP2 = true;
+            spawnP2(rdram, ctx, runtime);
+            if (!g_p2)
+                KM_WARN(Game, "coop: player 2 could not come back here");
+        }
+    }
+
+    void onFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_frame; // the test jumps below work with co-op off too (control runs)
+        if (g_on && g_p2 && !inObjectList(g_p2))
+        {
+            KM_INFO(Game, "coop: player 2 left with the room (frame " << g_frame << ")");
+            if (g_leads && rd32(kPlayerObj) == g_p2)
+                wr32(kPlayerObj, g_leadP1);
+            g_leads = false;
+            g_p2 = 0;
+            g_p2BarOf = 0;
+            g_target.clear();
+        }
+        if (g_on)
+        {
+            const uint32_t held2 = rd32(work::kAddress + kPadBlock); // the pad-2 block's held bits
+            const bool combo = (held2 & (kBtnL3 | kBtnR3)) == (kBtnL3 | kBtnR3);
+            static uint32_t clicksWere = 0;
+            if (const uint32_t clicks = held2 & (kBtnL3 | kBtnR3); clicks != clicksWere) // live check of the combo
+            {
+                KM_INFO(Game, "coop: pad 2 stick clicks " << ((clicks & kBtnL3) ? "L3 " : "") << ((clicks & kBtnR3) ? "R3" : "")
+                                                         << (clicks ? "" : "released"));
+                clicksWere = clicks;
+            }
+            bool test = false;
+            for (uint32_t f : g_testToggles)
+                test |= f == g_frame;
+            if ((combo && !g_comboHeld) || test)
+                toggleP2(rdram, ctx, runtime);
+            g_comboHeld = combo;
+        }
+        if (g_frame == 1u)
+        {
+            if (const char *v = std::getenv("KAMITE_COOP_TEST_TOGGLE"); v && *v)
+                for (std::istringstream in(v); in.good();)
+                {
+                    uint32_t f = 0;
+                    if (in >> f)
+                        g_testToggles.push_back(f);
+                    in.ignore(1);
+                }
+            if (const char *v = std::getenv("KAMITE_COOP_TEST_JUMP"); v && *v)
+            {
+                std::string s(v);
+                for (size_t at = 0; at < s.size();)
+                {
+                    const size_t end = std::min(s.find(',', at), s.size());
+                    unsigned f = 0, r = 0, i = 0;
+                    if (std::sscanf(s.substr(at, end - at).c_str(), "%u:%x:%u", &f, &r, &i) == 3)
+                        g_jumps.push_back({f, static_cast<uint16_t>(r), static_cast<uint8_t>(i)});
+                    at = end + 1;
+                }
+                std::ostringstream list;
+                for (const auto &p : debug_tools::jumpPoints())
+                    list << " r" << std::hex << p.room << ":" << std::dec << int(p.index);
+                KM_INFO(Game, "coop: test jumps " << g_jumps.size() << "; jump points:" << list.str());
+            }
+        }
+        // KAMITE_COOP_TEST_GOLD=frame:amount: the game's cCoreSave_addGold at that frame (as a pickup calls it).
+        static uint32_t goldFrame = 0, goldAmount = 0;
+        if (g_frame == 1u)
+            if (const char *v = std::getenv("KAMITE_COOP_TEST_GOLD"); v && *v)
+                std::sscanf(v, "%u:%u", &goldFrame, &goldAmount);
+        if (goldFrame && g_frame == goldFrame && g_on && g_p2DataReady)
+        {
+            callGuest(rdram, ctx, runtime, 0x1FA750u, {kCoreSave, goldAmount});
+            int32_t other;
+            std::memcpy(&other, g_p2Data + 0x20u, 4);
+            KM_INFO(Game, "coop: test gold +" << goldAmount << ": record " << int32_t(rd32(coreData() + 0x20u))
+                                               << ", other wallet " << other << ", live p" << g_live);
+        }
+        if (!g_jumps.empty() && g_frame >= g_jumps.front().frame)
+        {
+            const TestJump j = g_jumps.front();
+            if (debug_tools::jumpTo(rdram, ctx, runtime, j.room, j.index))
+            {
+                KM_INFO(Game, "coop: test jump to r" << std::hex << j.room << ":" << std::dec << int(j.index) << " at frame " << g_frame);
+                g_jumps.erase(g_jumps.begin());
+            }
         }
     }
 
@@ -495,8 +1095,15 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_camera_begin", &cameraBegin);
         ps2xRegisterHostHook("km_coop_camera_end", &cameraEnd);
         ps2xRegisterHostHook("km_coop_plbar", &secondBar);
+        ps2xRegisterHostHook("km_coop_add_gold", &addGoldBoth);
+        ps2xRegisterHostHook("km_coop_roulette_list", &rouletteList);
+        ps2xRegisterHostHook("km_coop_roulette_begin", &rouletteBegin);
+        ps2xRegisterHostHook("km_coop_roulette_end", &rouletteEnd);
+        ps2xRegisterHostHook("km_coop_action_begin", &actionBegin);
+        ps2xRegisterHostHook("km_coop_action_end", &actionEnd);
         const char *v = std::getenv("KAMITE_COOP");
         const bool on = g_ram && v && *v && *v != '0';
+        g_on = on;
         ps2xSetPatchFlag("coop", on);
         if (on)
             KM_INFO(Game, "coop: on (player 2 = controller 2)");

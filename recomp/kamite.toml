@@ -70,6 +70,30 @@ flag = "coop"
 address = "0x00143468"
 hook = "km_coop_plbar"
 flag = "coop"
+[[patches.hooks]] # cCoreSave_addGold entry (a0 = cCoreSave, a1 = amount): picked-up money to both players
+address = "0x001FA750"
+hook = "km_coop_add_gold"
+flag = "coop"
+[[patches.hooks]] # func_00125048 (the roulette's list, built in Gene's move): whose wheel it is
+address = "0x0012504C"
+hook = "km_coop_roulette_list"
+flag = "coop"
+[[patches.hooks]] # cCockRoulette move func_00145238 start: P2's wheel runs with his pad, data and object
+address = "0x0014523C"
+hook = "km_coop_roulette_begin"
+flag = "coop"
+[[patches.hooks]] # cCockRoulette move epilogue, 2nd instruction (bne at 0x145300 lands here, lq s0 in its delay slot)
+address = "0x001453EC"
+hook = "km_coop_roulette_end"
+flag = "coop"
+[[patches.hooks]] # func_001F7360 (action-button update, only caller cScenario_moveFrame) start: P2's roulette pick
+address = "0x001F7360"
+hook = "km_coop_action_begin"
+flag = "coop"
+[[patches.hooks]] # cScenario_moveFrame, back from func_001F7360 (lq s0): put P1 back
+address = "0x002C3660"
+hook = "km_coop_action_end"
+flag = "coop"
 [[patches.hooks]] # func_0031C4E0 epilogue (both branches; the hook skips the title room): make player 2
 address = "0x0031C5A0"
 hook = "km_coop_spawn"

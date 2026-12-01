@@ -249,7 +249,7 @@ namespace kamite
             const float lookHeight = loadFloat(rdram, cameraAt(ctx, 0x404u)) + loadFloat(rdram, cameraAt(ctx, 0x510u));
             const float lowest = std::asin(std::fmin(std::fmax((kClearance - lookHeight) / std::fmax(g_lastDistance, 0.5f), -1.0f), 1.0f));
             modern::setPitchFloor(lowest - pitch);
-            return pitch + std::fmax(g_freePitch, std::fmin(lowest - pitch, 0.0f));
+            return pitch + std::fmax(g_freePitch, std::fmin(lowest - pitch, 0.0f)) + coop::cameraPitchAdd();
         }
 
         // lwc1 $f4/$f0,0x410(s1) and lwc1 $f0,0x420(s1) where the eye is placed
