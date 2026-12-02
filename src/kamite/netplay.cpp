@@ -276,15 +276,27 @@ namespace kamite::netplay
             d.ram(obj + 0x2F4u, 4u);
             d.ram(obj + 0x54Au, 2u);
         }
-        uint64_t digest(std::string *summary)
+        // parts: each part's own digest (twister, P1, P2, save record, then each enemy), for netplay.log.
+        uint64_t digest(std::string *summary, std::string *parts = nullptr)
         {
             Digest d;
-            d.ram(0x3C3D08u, 4u);        // the twister's index
-            d.ram(0x754250u, 624u * 4u); // and its state
+            std::ostringstream ps;
+            ps << std::hex;
+            const auto part = [&](const char *name, auto &&add) {
+                Digest one;
+                add(one);
+                add(d);
+                if (parts)
+                    ps << " " << name << "=" << (one.h & 0xFFFFFFFFu);
+            };
+            part("rng", [](Digest &x) {
+                x.ram(0x3C3D08u, 4u);        // the twister's index
+                x.ram(0x754250u, 624u * 4u); // and its state
+            });
             const uint32_t p1 = rd32(0x747A94u), p2 = coop::player2Object();
-            addObject(d, p1);
-            addObject(d, p2);
-            d.ram(rd32(0x569B70u), 0x288u); // the save record (gold, level, items, vital)
+            part("p1", [&](Digest &x) { addObject(x, p1); });
+            part("p2", [&](Digest &x) { addObject(x, p2); });
+            part("save", [](Digest &x) { x.ram(rd32(0x569B70u), 0x288u); }); // gold, level, items, vital
             uint32_t slot = rd32(0x5864F0u + 0x500u), enemies = 0;
             for (int guard = 0; guard < 64 && inRam(slot, 16u); ++guard)
             {
@@ -296,9 +308,11 @@ namespace kamite::netplay
                 std::memcpy(&kind, g_ram + em + 0x2FEu, 2);
                 if (kind < 0x200u || kind >= 0x280u)
                     continue;
-                addObject(d, em);
+                part(("em@" + std::to_string(em)).c_str(), [&](Digest &x) { addObject(x, em); });
                 ++enemies;
             }
+            if (parts)
+                *parts = ps.str();
             if (summary)
             {
                 const auto pos = [](uint32_t obj) {
@@ -321,6 +335,15 @@ namespace kamite::netplay
             return d.h;
         }
 
+        // For finding a desync: the RAM at the last few digest frames; at the first desync each machine writes the one of
+        // that frame to netplay/desync_p<player>_<frame>.ram, and the digest lines go to netplay/netplay.log too.
+        std::map<uint32_t, std::vector<uint8_t>> g_snaps;
+        uint32_t g_desyncFrame = ~0u;
+        void note(const std::string &line)
+        {
+            std::ofstream(g_dir / "netplay.log", std::ios::app) << line << std::endl;
+        }
+
         void compareHashes()
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -335,6 +358,7 @@ namespace kamite::netplay
                 if (other->second != it->second && !g_desync)
                 {
                     g_desync = true;
+                    g_desyncFrame = it->first;
                     KM_ERROR(Game, "netplay: DESYNC at frame " << it->first << ": this machine 0x" << std::hex << it->second
                                                                << ", the other 0x" << other->second);
                 }
@@ -367,6 +391,7 @@ namespace kamite::netplay
                 g_remote.emplace(f, neutral());
             }
             g_phase = Phase::Running;
+            note("--- running, player " + std::to_string(g_role));
             KM_INFO(Game, "netplay: running, you are player " << g_role << ", input delay " << g_delay << " frames");
         }
 
@@ -415,10 +440,15 @@ namespace kamite::netplay
             g_now[1] = g_role == 1 ? theirs : mine;
             g_inject = true;
 
+            // KAMITE_NET_TEST_DESYNC=<frame>: this machine's twister is changed at that frame (tests the desync dump).
+            static const long testDesync = [] { const char *v = std::getenv("KAMITE_NET_TEST_DESYNC"); return v ? std::atol(v) : -1L; }();
+            if (testDesync >= 0 && g_frame == static_cast<uint32_t>(testDesync))
+                g_ram[0x754250u] ^= 1u;
             if (g_frame % kHashEvery == 0u)
             {
                 std::string summary;
-                const uint64_t h = digest(g_frame % 300u == 0u ? &summary : nullptr);
+                std::string parts;
+                const uint64_t h = digest(g_frame % 300u == 0u ? &summary : nullptr, &parts);
                 uint8_t hm[12];
                 std::memcpy(hm, &g_frame, 4);
                 std::memcpy(hm + 4, &h, 8);
@@ -427,7 +457,37 @@ namespace kamite::netplay
                     std::lock_guard<std::mutex> lock(g_mutex);
                     g_localHash[g_frame] = h;
                 }
+                if (!g_desync)
+                {
+                    g_snaps[g_frame].assign(g_ram, g_ram + 0x2000000u);
+                    while (g_snaps.size() > 4u)
+                        g_snaps.erase(g_snaps.begin());
+                }
                 compareHashes();
+                if (g_desyncFrame != ~0u)
+                {
+                    std::ostringstream line;
+                    line << "DESYNC at frame " << g_desyncFrame << " (found at frame " << g_frame << ")";
+                    const auto snap = g_snaps.find(g_desyncFrame);
+                    if (snap != g_snaps.end())
+                    {
+                        const fs::path file = g_dir / ("desync_p" + std::to_string(g_role) + "_" + std::to_string(g_desyncFrame) + ".ram");
+                        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(snap->second.data()), snap->second.size());
+                        line << ", RAM in " << file.filename().string();
+                    }
+                    note(line.str());
+                    KM_ERROR(Game, "netplay: " << line.str());
+                    g_snaps.clear();
+                    g_desyncFrame = ~0u;
+                }
+                {
+                    std::ostringstream line;
+                    line << "frame " << g_frame << " digest 0x" << std::hex << h << std::dec;
+                    if (!summary.empty())
+                        line << " " << summary;
+                    line << " |" << parts;
+                    note(line.str());
+                }
                 if (!summary.empty())
                     KM_INFO(Game, "netplay: frame " << g_frame << " digest 0x" << std::hex << h << std::dec << " " << summary
                                                     << (g_desync ? " (desynced)" : ""));

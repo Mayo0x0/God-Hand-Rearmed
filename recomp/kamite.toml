@@ -74,6 +74,18 @@ flag = "coop"
 address = "0x002A67A0"
 hook = "km_coop_draw_end"
 flag = "coop"
+[[patches.hooks]] # func_00319520 (in Move), before it tests +0x250 bit 0x200000 (not drawn): online, the parts always
+address = "0x003195C4"
+hook = "km_coop_parts_s1"
+flag = "coop"
+[[patches.hooks]] # func_00319520, the second test
+address = "0x00319610"
+hook = "km_coop_parts_s1"
+flag = "coop"
+[[patches.hooks]] # func_00318B58, the same test ($s4 = the model)
+address = "0x003190F8"
+hook = "km_coop_parts_s4"
+flag = "coop"
 [[patches.hooks]] # cCockPlBar trans, after its region end (0x143464), s4 = the bar: player 2's bar
 address = "0x00143468"
 hook = "km_coop_plbar"

@@ -488,6 +488,18 @@ namespace kamite::coop
             g_viewValid = true;
         }
 
+        // What the drawing writes back reaches the game: cModel_Trans clears +0x250 bit 0x200000 on the models it draws
+        // (cWorldLight_Move sets it each frame), and func_00319520 / func_00318B58 (from Move) skip cModel_calcParts, the
+        // skeleton's parts, while it is set. With each machine's own view a model on one picture only had its parts on
+        // one machine. Online the bit is cleared before those tests: every model's parts, on both machines.
+        void partsAlways(uint32_t model)
+        {
+            if (netplay::localPlayer() && model)
+                wr32(model + 0x250u, rd32(model + 0x250u) & ~0x200000u);
+        }
+        void partsS1(uint8_t *, R5900Context *ctx, PS2Runtime *) { partsAlways(GPR_U32(ctx, 17)); }
+        void partsS4(uint8_t *, R5900Context *ctx, PS2Runtime *) { partsAlways(GPR_U32(ctx, 20)); }
+
         void drawEnd(uint8_t *, R5900Context *, PS2Runtime *)
         {
             if (!g_drawSwap)
@@ -784,12 +796,7 @@ namespace kamite::coop
                     giveMenu(false);
                 if (g_wantMenu > 0)
                     --g_wantMenu;
-                if (g_p2 && (pressed2 & kBtnSelect))
-                {
-                    g_camMode = (g_camMode + 1) % kCamModes;
-                    g_sideInit = false;
-                    KM_INFO(Game, "coop: camera " << kCamModeNames[g_camMode]);
-                }
+                // Select on controller 2 no longer cycles the camera modes (the owner, 2026-12-02): g_camMode stays 0.
                 if (g_p2 && (pressed2 & kBtnStart))
                 {
                     padP2IntoP1(); // the game sees controller 2's Start as player 1's: it opens the pause menu
@@ -1151,6 +1158,26 @@ namespace kamite::coop
                 state.buttons = 0x2000u; // Circle (command bit 35: the stomp button, A on a Switch pad)
             return;
         }
+        if (mode == "far") // the stick up, left, down, right for 10 s each (away from P1 and back), Square now and then
+        {
+            const uint32_t m = polls.fetch_add(1u) % 2400u;
+            state = {};
+            state.connected = true;
+            if (m < 600u)
+                state.leftY = 0x00u;
+            else if (m < 1200u)
+                state.leftX = 0x00u;
+            else if (m < 1800u)
+                state.leftY = 0xFFu;
+            else
+                state.leftX = 0xFFu;
+            if (m % 200u < 4u)
+            {
+                state.buttons = 0x8000u;
+                state.pressure[static_cast<size_t>(ps2x::iop::PadPressure::Square)] = 0xFFu;
+            }
+            return;
+        }
         if (mode == "toggle" || mode == "roulette")
         {
             // toggle: L3+R3 every 20 s. roulette: R1 every 20 s (opens the wheel), Cross 1 s later (picks).
@@ -1418,6 +1445,8 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_camera_end", &cameraEnd);
         ps2xRegisterHostHook("km_coop_draw_begin", &drawBegin);
         ps2xRegisterHostHook("km_coop_draw_end", &drawEnd);
+        ps2xRegisterHostHook("km_coop_parts_s1", &partsS1);
+        ps2xRegisterHostHook("km_coop_parts_s4", &partsS4);
         ps2xRegisterHostHook("km_coop_plbar", &secondBar);
         ps2xRegisterHostHook("km_coop_add_gold", &addGoldBoth);
         ps2xRegisterHostHook("km_coop_money", &secondMoney);
