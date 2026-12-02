@@ -40,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -525,6 +526,11 @@ namespace kamite::netplay
             KM_ERROR(Game, "netplay: KAMITE_NET=" << spec << ": use host[:port] or join:<address>[:port]");
             return;
         }
+#if defined(_MSC_VER) && defined(_M_X64)
+        // The UCRT's sin / cos / atan2 / exp take FMA3 code on CPUs that have it, which can round differently: online
+        // both machines take the plain SSE2 code, so the host-side maths (60 FPS poses and the like) match bit for bit.
+        _set_FMA3_enable(0);
+#endif
         if (const char *d = std::getenv("KAMITE_NET_DELAY"); d && *d)
             g_delay = std::max(1u, std::min(30u, static_cast<uint32_t>(std::strtoul(d, nullptr, 10))));
         g_local = neutral();
