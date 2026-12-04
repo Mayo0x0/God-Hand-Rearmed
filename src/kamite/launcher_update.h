@@ -85,6 +85,12 @@ namespace kamite::launcher::update
     // exeDir: the program folder (paths::programDir()).
     void startInstall(Installer &installer, const Release &release, const std::filesystem::path &exeDir);
 
+    // Test builds from one's own web server, before anything else starts ([Launcher] UpdateUrl in GHR.ini, or
+    // KAMITE_UPDATE_URL): <url>/latest.txt names the newest zip, GHR-tester-<commit>-<commit time>.zip, beside it
+    // (tools/win/Pack-TestBuild.ps1 writes both). A build of a newer commit than ours is installed at once, as the
+    // launcher's Update does; true then, and the caller starts the program again. Progress goes to the console.
+    bool installFromUrl(const std::filesystem::path &exeDir, const std::string &url);
+
     // The launcher's start: removes the old program files a finished update renamed aside (on a thread: the old
     // process may still be closing).
     void cleanup(const std::filesystem::path &exeDir);

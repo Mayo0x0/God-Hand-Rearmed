@@ -71,6 +71,8 @@
 #include "kamite/camera.h"
 #if KAMITE_HAS_LAUNCHER
 #include "kamite/launcher.h"
+#include "kamite/launcher_update.h"
+#include "kamite/ini_file.h"
 #endif
 #include "kamite/pc_sampler.h"
 #include "kamite/native/native.h"
@@ -960,6 +962,37 @@ int main(int argc, char *argv[])
         settingNotes.push_back(std::move(note));
     if (!migrationNote.empty())
         settingNotes.insert(settingNotes.begin(), migrationNote);
+#if KAMITE_HAS_LAUNCHER && defined(_WIN32)
+    // Test builds from one's own server ([Launcher] UpdateUrl, launcher_update.h): installed before netplay connects;
+    // the new build then runs with the same command line and environment, and this process waits for it.
+    if (!envFlag("KAMITE_HEADLESS", false) && !envFlag("KAMITE_UPDATED", false)) // KAMITE_UPDATED: the build just installed
+    {
+        kamite::IniFile ini;
+        ini.load(exeDir / "GHR.ini");
+        const char *env = std::getenv("KAMITE_UPDATE_URL");
+        const std::string url = env && *env ? std::string(env) : ini.get("Launcher", "UpdateUrl", "");
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH); // before the update renames this exe aside
+        if (!url.empty() && kamite::launcher::update::installFromUrl(kamite::paths::programDir(), url))
+        {
+            STARTUPINFOW startup{};
+            startup.cb = sizeof(startup);
+            PROCESS_INFORMATION process{};
+            std::wstring command = GetCommandLineW();
+            _putenv_s("KAMITE_UPDATED", "1");
+            if (CreateProcessW(self, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+            {
+                WaitForSingleObject(process.hProcess, INFINITE);
+                DWORD code = 0;
+                GetExitCodeProcess(process.hProcess, &code);
+                return static_cast<int>(code);
+            }
+            KM_ERROR(Boot, "update: the new build could not be started");
+        }
+        else if (!url.empty())
+            kamite::launcher::update::cleanup(kamite::paths::programDir()); // the last update's renamed files (the launcher may not run)
+    }
+#endif
     kamite::netplay::boot(exeDir); // KAMITE_NET: open the port, or join the host and take its gameplay settings
     kamite::test_mode::keepBootSettings(settingNotes); // a replay writes them beside its outputs (<case>.<rate>.settings.txt)
     kamite::setCameraIniPath(exeDir / "GHR.ini"); // the F2 menu's Camera tab saves there

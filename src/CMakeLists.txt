@@ -60,6 +60,7 @@ set(KAMITE_HOST_SOURCES
     kamite/buck_breaker.cpp
     kamite/coop.cpp
     kamite/netplay.cpp
+    kamite/net_udp.cpp
     kamite/mash_assist.cpp
     kamite/punish_fit.cpp
     kamite/texture_slots.cpp

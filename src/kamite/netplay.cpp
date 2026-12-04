@@ -13,6 +13,7 @@
 
 #include "kamite/netplay.h"
 #include "kamite/coop.h"
+#include "kamite/net_udp.h"
 #include "kamite/log.h"
 #include "kamite/test_mode.h"
 #include "runtime/ps2_hotkeys.h"
@@ -100,6 +101,7 @@ namespace kamite::netplay
         int g_role = 0; // 1 host, 2 join
         fs::path g_dir; // <exe>/netplay: the state files
         Sock g_sock = kNoSock;
+        bool g_udp = false; // KAMITE_NET_RELAY: the stream is net_udp's (through the relay or punched), not g_sock
         std::mutex g_sendMutex;
 
         std::mutex g_mutex; // everything the receive thread fills
@@ -152,6 +154,8 @@ namespace kamite::netplay
 
         bool sendAll(const void *data, size_t size)
         {
+            if (g_udp)
+                return udp::write(data, size);
             const char *p = static_cast<const char *>(data);
             while (size)
             {
@@ -165,6 +169,8 @@ namespace kamite::netplay
         }
         bool recvAll(void *data, size_t size)
         {
+            if (g_udp)
+                return udp::read(data, size);
             char *p = static_cast<char *>(data);
             while (size)
             {
@@ -180,7 +186,7 @@ namespace kamite::netplay
         {
             std::lock_guard<std::mutex> lock(g_sendMutex);
             const uint32_t head[2] = {type, size};
-            if (g_sock == kNoSock || !sendAll(head, 8u) || (size && !sendAll(payload, size)))
+            if ((!g_udp && g_sock == kNoSock) || !sendAll(head, 8u) || (size && !sendAll(payload, size)))
             {
                 std::lock_guard<std::mutex> state(g_mutex);
                 g_closed = true;
@@ -233,6 +239,17 @@ namespace kamite::netplay
         {
             int one = 1;
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&one), sizeof(one));
+        }
+
+        void takeSettings(const std::string &text)
+        {
+            std::istringstream lines(text);
+            for (std::string line; std::getline(lines, line);)
+            {
+                const size_t eq = line.find('=');
+                setEnv(line.substr(0, eq), eq == std::string::npos ? nullptr : line.c_str() + eq + 1);
+            }
+            KM_INFO(Game, "netplay: joined; the host's gameplay settings are in use");
         }
 
         std::string settingsText()
@@ -529,10 +546,10 @@ namespace kamite::netplay
             if (spec.size() > 5u)
                 port = static_cast<uint16_t>(std::strtoul(spec.c_str() + 5, nullptr, 10));
         }
-        else if (spec.rfind("join:", 0) == 0)
+        else if (spec.rfind("join", 0) == 0)
         {
             g_role = 2;
-            address = spec.substr(5);
+            address = spec.size() > 5u ? spec.substr(5) : std::string();
             if (const size_t colon = address.rfind(':'); colon != std::string::npos && address.find(':') == colon)
             {
                 port = static_cast<uint16_t>(std::strtoul(address.c_str() + colon + 1, nullptr, 10));
@@ -541,7 +558,7 @@ namespace kamite::netplay
         }
         else
         {
-            KM_ERROR(Game, "netplay: KAMITE_NET=" << spec << ": use host[:port] or join:<address>[:port]");
+            KM_ERROR(Game, "netplay: KAMITE_NET=" << spec << ": use host[:port] or join:<address>[:port] (join alone with KAMITE_NET_RELAY)");
             return;
         }
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -562,7 +579,34 @@ namespace kamite::netplay
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-        if (g_role == 1)
+        // KAMITE_NET_RELAY=name[:port] (tools/netplay_relay): through the relay, punched when the routers allow it, with
+        // KAMITE_NET_ROOM the room code (the host's own pick; 0 or none: the relay picks one and the log names it).
+        const std::string relay = std::getenv("KAMITE_NET_RELAY") ? std::getenv("KAMITE_NET_RELAY") : "";
+        const uint32_t room = std::getenv("KAMITE_NET_ROOM") ? static_cast<uint32_t>(std::strtoul(std::getenv("KAMITE_NET_ROOM"), nullptr, 10)) : 0u;
+        g_udp = !relay.empty();
+        if (g_udp && g_role == 2 && room == 0)
+        {
+            KM_ERROR(Game, "netplay: joining through the relay needs KAMITE_NET_ROOM, the host's room code");
+            g_role = 0;
+            return;
+        }
+        if (g_udp && g_role == 1)
+        {
+            std::thread([relay, room] {
+                if (!udp::open(true, relay, room, 0))
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    g_closed = true;
+                    g_cv.notify_all();
+                    return;
+                }
+                const std::string text = settingsText();
+                sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
+                KM_INFO(Game, "netplay: player 2 connected");
+                receiveLoop();
+            }).detach();
+        }
+        else if (g_role == 1)
         {
             const Sock listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             int one = 1;
@@ -590,6 +634,19 @@ namespace kamite::netplay
                 KM_INFO(Game, "netplay: player 2 connected");
                 receiveLoop();
             }).detach();
+        }
+        else if (g_udp)
+        {
+            uint32_t type = 0;
+            std::string text;
+            if (!udp::open(false, relay, room, 120) || !recvMsg(type, text) || type != kSettings) // 2 minutes for the host
+            {
+                KM_ERROR(Game, "netplay: no host in room " << room << " on the relay " << relay);
+                g_role = 0;
+                return;
+            }
+            takeSettings(text);
+            std::thread(receiveLoop).detach();
         }
         else
         {
@@ -624,13 +681,7 @@ namespace kamite::netplay
                 return;
             }
             noDelay(g_sock);
-            std::istringstream lines(text);
-            for (std::string line; std::getline(lines, line);)
-            {
-                const size_t eq = line.find('=');
-                setEnv(line.substr(0, eq), eq == std::string::npos ? nullptr : line.c_str() + eq + 1);
-            }
-            KM_INFO(Game, "netplay: joined; the host's gameplay settings are in use");
+            takeSettings(text);
             std::thread(receiveLoop).detach();
         }
         for (const auto &f : kForced)

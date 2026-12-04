@@ -711,6 +711,50 @@ namespace kamite::launcher::update
         installer.worker = std::thread([&installer, release, exeDir] { install(installer, release, exeDir); });
     }
 
+    bool installFromUrl(const std::filesystem::path &exeDir, const std::string &url)
+    {
+        const std::string base = url.empty() || url.back() == '/' ? url : url + "/";
+        std::vector<uint8_t> bytes;
+        if (!platform::httpGet(base + "latest.txt", bytes, 4096u))
+        {
+            KM_INFO(Boot, "update: " << base << "latest.txt could not be read (offline?)");
+            return false;
+        }
+        std::string name(bytes.begin(), bytes.end());
+        name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }), name.end());
+        std::string commit;
+        uint64_t time = 0;
+        if (!parseTesterAsset(lower(name), commit, time) || name.find('/') != std::string::npos)
+        {
+            KM_INFO(Boot, "update: " << base << "latest.txt names no build (" << name << ")");
+            return false;
+        }
+        const std::string ours = KAMITE_GIT_COMMIT;
+        if (sameCommit(commit, ours) || (KAMITE_GIT_TIME != 0 && time <= KAMITE_GIT_TIME))
+        {
+            KM_INFO(Boot, "update: build " << commit << " on the server is not newer than ours (" << ours << ")");
+            return false;
+        }
+        std::printf("GHR: downloading build %s ...\n", commit.c_str());
+        std::fflush(stdout);
+        Release release;
+        release.tag = "Build " + commit;
+        release.zipUrl = base + name;
+        Installer installer;
+        startInstall(installer, release, exeDir);
+        while (installer.stage.load() == static_cast<int>(Stage::Downloading) || installer.stage.load() == static_cast<int>(Stage::Installing))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::printf("\rGHR: %llu MB", static_cast<unsigned long long>(installer.received.load() >> 20));
+            std::fflush(stdout);
+        }
+        installer.worker.join();
+        const bool done = installer.stage.load() == static_cast<int>(Stage::Done);
+        std::printf("\nGHR: %s\n", done ? ("build " + commit + " installed, starting it").c_str() : ("the update failed: " + installer.error).c_str());
+        std::fflush(stdout);
+        return done;
+    }
+
     void cleanup(const std::filesystem::path &exeDir)
     {
         const fs::path listPath = exeDir / kCleanupList;
