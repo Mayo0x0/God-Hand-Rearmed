@@ -25,6 +25,8 @@ namespace ps2_host_input
     void setVibration(uint32_t port, uint32_t slot, uint8_t smallMotor, uint8_t largeMotor);
     // While blocked (the in-game menu is open) every pad stays plugged in but idle, so the game keeps running.
     void setBlocked(bool blocked);
+    // Multiplayer (co-op, online): the mouse does nothing in the game (no mouse camera, buttons, wheel or menu pointer).
+    void setMouseOff(bool off);
     // While set (the in-game menu is open and lets the game keep the controllers and keys), the mouse is the menu's:
     // no mouse camera, no mouse-button bindings, the cursor stays free.
     void setMenuHasMouse(bool menu);

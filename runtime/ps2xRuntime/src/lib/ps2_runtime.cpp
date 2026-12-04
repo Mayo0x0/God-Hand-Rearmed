@@ -3823,6 +3823,8 @@ void PS2Runtime::run()
             ps2x::hotkeys::fire(Action::Dump2D);
         if (!shortcutsOff && ps2x::hotkeys::pressed(Action::RecordCase))
             ps2x::hotkeys::fire(Action::RecordCase); // the game layer's test mode takes it
+        if (!shortcutsOff && ps2x::hotkeys::pressed(Action::NetResync))
+            ps2x::hotkeys::fire(Action::NetResync); // the game layer's netplay takes it
         if (!shortcutsOff && ps2x::hotkeys::pressed(Action::RamDump))
         {
             // Debug capture: VU1 trace of the next 2 fields (vu1trace_<tick>.bin) plus the EE RAM (ram_<tick>.bin).

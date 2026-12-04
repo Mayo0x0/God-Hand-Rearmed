@@ -118,6 +118,22 @@ flag = "coop"
 address = "0x002C3660"
 hook = "km_coop_action_end"
 flag = "coop"
+[[patches.hooks]] # cActionButton_set, the unit found ($v1; $s0 = the manager): who it is offered to
+address = "0x001F78A8"
+hook = "km_coop_action_set"
+flag = "coop"
+[[patches.hooks]] # func_001F7360's unit loop head ($s0 = the unit): a unit offered to P2 runs with him as the player
+address = "0x001F73F8"
+hook = "km_coop_action_unit"
+flag = "coop"
+[[patches.hooks]] # func_001F75D0 entry (after the unit loop): P1 back, the owners cleared
+address = "0x001F75D0"
+hook = "km_coop_action_done"
+flag = "coop"
+[[patches.hooks]] # cHeatSys_AddHeatGage entry: the gain to the gauge of the Gene the enemy is after
+address = "0x002A9978"
+hook = "km_coop_heat_add"
+flag = "coop"
 [[patches.hooks]] # func_0031C4E0 epilogue (both branches; the hook skips the title room): make player 2
 address = "0x0031C5A0"
 hook = "km_coop_spawn"

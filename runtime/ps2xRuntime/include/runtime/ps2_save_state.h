@@ -23,6 +23,8 @@ namespace ps2x::savestate
     void requestLoad(std::filesystem::path path);
     void requestQuickSave();
     void requestQuickLoad();
+    // Multiplayer (co-op, online): the quick save / load requests (F5 / F9, the controller's) only show a notice.
+    void setQuickBlocked(bool blocked);
     // States loaded / saved so far (they change right after the load or save, before the game runs again).
     [[nodiscard]] uint32_t loadCount();
     [[nodiscard]] uint32_t saveCount();

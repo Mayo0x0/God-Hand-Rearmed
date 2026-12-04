@@ -34,6 +34,7 @@ namespace ps2x::hotkeys
         SlowMotion,  // Shift+F2: full speed -> 1/2 -> 1/4 -> 1/8 -> full (ps2_time_control.h)
         Pause,       // Shift+F3: pause / resume
         FrameStep,   // Shift+F4: one game frame on (pauses first)
+        NetResync,   // Shift+F9: online, both machines load the host's state again (kamite/netplay.cpp)
         Count
     };
 

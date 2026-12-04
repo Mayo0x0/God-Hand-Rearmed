@@ -15,7 +15,9 @@
 #include "kamite/coop.h"
 #include "kamite/log.h"
 #include "kamite/test_mode.h"
+#include "runtime/ps2_hotkeys.h"
 #include "runtime/ps2_save_state.h"
+#include "ps2_host_input.h"
 
 // After the runtime's headers: windows.h defines EXCEPTION_BREAKPOINT and the like, which ps2_runtime.h has as names.
 #if defined(_WIN32)
@@ -69,8 +71,8 @@ namespace kamite::netplay
         enum : uint32_t
         {
             kSettings = 1, // host -> join, at connect: "NAME=value" or "NAME" (unset) lines
-            kReady = 2,    // join -> host: the game loop runs, send the state
-            kState = 3,    // host -> join: u32 size, the state file, u32 size, memory card 1 (0: none)
+            kReady = 2,    // join -> host: the game loop runs, send the state (again: a resync, the NetResync key)
+            kState = 3,    // host -> join: u32 size, the state file, u32 size, memory card 1 (0: none), u32 first frame
             kInput = 4,    // u32 frame, 18 status bytes: this machine's pad for that frame
             kHash = 5      // u32 frame, u64 digest
         };
@@ -121,7 +123,7 @@ namespace kamite::netplay
         };
         Phase g_phase = Phase::Off;
         uint32_t g_frame = 0, g_count = 0, g_delay = 3;
-        uint32_t g_saves = 0, g_loads = 0, g_boot = 0;
+        uint32_t g_saves = 0, g_loads = 0, g_boot = 0, g_base = 0; // g_base: the first frame after the (re)load
         bool g_sentReady = false, g_desync = false;
         std::map<uint32_t, Pad> g_mine;
         std::map<uint32_t, uint64_t> g_localHash;
@@ -382,17 +384,28 @@ namespace kamite::netplay
 
         void startRunning()
         {
-            g_frame = 0;
+            // A resync goes on from a frame past every one still on the wire (g_base): the other's pads and digests for
+            // the new frames may already be here, the older ones go.
+            g_frame = g_base;
             g_mine.clear();
             g_localHash.clear();
-            for (uint32_t f = 0; f < g_delay; ++f)
+            g_snaps.clear();
+            g_desync = false;
+            g_desyncFrame = ~0u;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_remote.erase(g_remote.begin(), g_remote.lower_bound(g_base));
+                g_ready = false; // a resync asked while this one ran is this one
+                g_remoteHash.erase(g_remoteHash.begin(), g_remoteHash.lower_bound(g_base));
+            }
+            for (uint32_t f = g_base; f < g_base + g_delay; ++f)
             {
                 g_mine[f] = neutral();
                 std::lock_guard<std::mutex> lock(g_mutex);
                 g_remote.emplace(f, neutral());
             }
             g_phase = Phase::Running;
-            note("--- running, player " + std::to_string(g_role));
+            note("--- running, player " + std::to_string(g_role) + ", from frame " + std::to_string(g_base));
             KM_INFO(Game, "netplay: running, you are player " << g_role << ", input delay " << g_delay << " frames");
         }
 
@@ -421,11 +434,16 @@ namespace kamite::netplay
             {
                 std::unique_lock<std::mutex> lock(g_mutex);
                 auto waited = std::chrono::steady_clock::now();
-                while (!g_remote.count(g_frame) && !g_closed)
+                while (!g_remote.count(g_frame) && !g_closed && g_state.empty())
                     if (g_cv.wait_for(lock, std::chrono::seconds(5)) == std::cv_status::timeout)
                         KM_INFO(Game, "netplay: frame " << g_frame << ": waiting for player " << (g_role == 1 ? 2 : 1) << " ("
                                                         << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - waited).count()
                                                         << " s)");
+                if (!g_remote.count(g_frame) && !g_state.empty())
+                {
+                    g_phase = Phase::Waiting; // the host's state for a resync: loaded at the next frame
+                    return;
+                }
                 if (!g_remote.count(g_frame))
                 {
                     lock.unlock();
@@ -531,6 +549,9 @@ namespace kamite::netplay
         // both machines take the plain SSE2 code, so the host-side maths (60 FPS poses and the like) match bit for bit.
         _set_FMA3_enable(0);
 #endif
+        // A quick save / load or the mouse on one machine only is a desync: online neither does anything.
+        ps2x::savestate::setQuickBlocked(true);
+        ps2_host_input::setMouseOff(true);
         if (const char *d = std::getenv("KAMITE_NET_DELAY"); d && *d)
             g_delay = std::max(1u, std::min(30u, static_cast<uint32_t>(std::strtoul(d, nullptr, 10))));
         g_local = neutral();
@@ -622,6 +643,7 @@ namespace kamite::netplay
     void onFrame(uint8_t *rdram)
     {
         g_ram = rdram;
+        const bool resyncKey = ps2x::hotkeys::take(ps2x::hotkeys::Action::NetResync); // taken in every phase: no late press
         switch (g_phase)
         {
         case Phase::Waiting:
@@ -645,6 +667,9 @@ namespace kamite::netplay
                 if (size + 8u > state.size())
                     return;
                 std::memcpy(&card, state.data() + 4u + size, 4);
+                g_base = 0;
+                if (12u + size + card <= state.size())
+                    std::memcpy(&g_base, state.data() + 8u + size + card, 4);
                 const fs::path file = g_dir / "join.state";
                 std::ofstream(file, std::ios::binary | std::ios::trunc).write(state.data() + 4, size);
                 if (card && 8u + size + card <= state.size())
@@ -667,6 +692,7 @@ namespace kamite::netplay
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (!g_ready)
                     return;
+                g_ready = false;
             }
             g_saves = ps2x::savestate::saveCount();
             ps2x::savestate::requestSave(g_dir / "host.state");
@@ -690,6 +716,7 @@ namespace kamite::netplay
             n = static_cast<uint32_t>(card.size());
             msg.append(reinterpret_cast<const char *>(&n), 4);
             msg += card;
+            msg.append(reinterpret_cast<const char *>(&g_base), 4);
             sendMsg(kState, msg.data(), static_cast<uint32_t>(msg.size()));
             g_loads = ps2x::savestate::loadCount();
             ps2x::savestate::requestLoad(g_dir / "host.state"); // both start from the same loaded state
@@ -704,6 +731,37 @@ namespace kamite::netplay
                 return;
             [[fallthrough]];
         case Phase::Running:
+            // KAMITE_NET_TEST_RESYNC=<frame>: this machine asks for a resync at that frame, as the key does (tests).
+            static const long testResync = [] { const char *v = std::getenv("KAMITE_NET_TEST_RESYNC"); return v ? std::atol(v) : -1L; }();
+            if (resyncKey || (testResync >= 0 && g_frame == static_cast<uint32_t>(testResync)))
+            {
+                note("--- resync asked here at frame " + std::to_string(g_frame));
+                KM_INFO(Game, "netplay: resync asked at frame " << g_frame);
+                if (g_role == 2)
+                    sendMsg(kReady, nullptr, 0u); // the host saves and sends its state, as at the start
+                else
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    g_ready = true;
+                }
+            }
+            if (g_role == 1)
+            {
+                bool resync;
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    resync = g_ready;
+                }
+                if (resync)
+                {
+                    // Past the frames the join may still run on its buffered pads, on the digest grid.
+                    g_base = (g_frame / kHashEvery + 10u) * kHashEvery;
+                    note("--- resync from frame " + std::to_string(g_frame) + ": the state goes to player 2");
+                    KM_INFO(Game, "netplay: resync at frame " << g_frame << ", saving the state");
+                    g_phase = Phase::Waiting; // saves and sends, as at the start
+                    return;
+                }
+            }
             step();
             return;
         default:

@@ -35,6 +35,7 @@ namespace ps2x::hotkeys
             {"SlowMotion", "Slow motion (1/2, 1/4, 1/8, full speed)", {KEY_F2, true}},
             {"Pause", "Pause / resume the game", {KEY_F3, true}},
             {"FrameStep", "Step one frame (pauses first)", {KEY_F4, true}},
+            {"NetResync", "Online: resync (both load the host's state)", {KEY_F9, true}},
         };
 
 

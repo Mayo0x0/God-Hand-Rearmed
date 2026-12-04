@@ -1821,6 +1821,7 @@ namespace ps2_host_input
         std::array<std::atomic<int>, 2> g_stickDeadzone{-1, -1}; // setStickDeadzone (percent); -1 = the environment's
         std::atomic<int> g_swapSticks{-1};                         // setSwapSticks; -1 = the environment's
         std::atomic<bool> g_mouseCameraEnabled{false};
+        std::atomic<bool> g_mouseOff{false}; // setMouseOff: multiplayer
         std::atomic<bool> g_mouseStickEnabled{true};
         bool g_mouseLocked = false;
         int g_ignoredMouseButton = -1;
@@ -1876,7 +1877,8 @@ namespace ps2_host_input
                 return IsKeyDown(element.code) ? 1.0f : 0.0f;
             case Source::Pointer:
                 // With the mouse camera on, only while the mouse is captured (the click that captures it is skipped).
-                if (g_mouseCameraEnabled.load(std::memory_order_relaxed) && (!g_mouseLocked || element.code == g_ignoredMouseButton))
+                if (g_mouseOff.load(std::memory_order_relaxed) ||
+                    (g_mouseCameraEnabled.load(std::memory_order_relaxed) && (!g_mouseLocked || element.code == g_ignoredMouseButton)))
                     return 0.0f;
                 return IsWindowFocused() && !g_menuMouse.load(std::memory_order_relaxed) && IsMouseButtonDown(element.code) ? 1.0f : 0.0f;
             case Source::PadButton:
@@ -2036,7 +2038,7 @@ namespace ps2_host_input
             const bool menu = g_menuSamples >= 2 || (menuNow && g_pointerMenu);
             const bool backInPlay = g_pointerMenu && !menu;
             g_pointerMenu = menu;
-            if (!g_mouseCameraEnabled.load(std::memory_order_relaxed) || menu)
+            if (!g_mouseCameraEnabled.load(std::memory_order_relaxed) || menu || g_mouseOff.load(std::memory_order_relaxed))
             {
                 if (g_mouseLocked)
                     EnableCursor();
@@ -2619,7 +2621,7 @@ namespace ps2_host_input
             g_pointerActiveLast = g_pointerActive;
             g_pointerActive = at != 0 && now - at < std::chrono::duration_cast<std::chrono::nanoseconds>(kMenuPointerLapse).count() &&
                               g_menuLayerWanted.load(std::memory_order_relaxed) && !g_menuMouse.load(std::memory_order_relaxed) &&
-                              !g_blocked.load(std::memory_order_relaxed) && IsWindowFocused();
+                              !g_blocked.load(std::memory_order_relaxed) && !g_mouseOff.load(std::memory_order_relaxed) && IsWindowFocused();
         }
 
         // After sampleMouse: the menus' clicks (setMenuPointer) and the pointer's place for them.
@@ -2666,7 +2668,9 @@ namespace ps2_host_input
             const uint32_t edge = g_pointerInputHeld & ~g_pointerInputBefore;
             g_pointerInputBefore = g_pointerInputHeld;
             const Vector2 delta = GetMouseDelta();
-            if (std::fabs(delta.x) > 0.5f || std::fabs(delta.y) > 0.5f || GetMouseWheelMove() != 0.0f ||
+            if (g_mouseOff.load(std::memory_order_relaxed))
+                g_lastInputMouse = false; // no pointer to show
+            else if (std::fabs(delta.x) > 0.5f || std::fabs(delta.y) > 0.5f || GetMouseWheelMove() != 0.0f ||
                 IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) ||
                 IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE) || IsMouseButtonPressed(MOUSE_BUTTON_SIDE) ||
                 IsMouseButtonPressed(MOUSE_BUTTON_EXTRA))
@@ -2706,7 +2710,8 @@ namespace ps2_host_input
         // The mouse wheel in the roulette: each notch a d-pad tap (kWheelTap down, kWheelTap up), up to three queued.
         {
             const auto now = std::chrono::steady_clock::now();
-            if ((g_menuRoulette.load(std::memory_order_relaxed) || g_pointerActive) && IsWindowFocused() && !blocked)
+            if ((g_menuRoulette.load(std::memory_order_relaxed) || g_pointerActive) && IsWindowFocused() && !blocked &&
+                !g_mouseOff.load(std::memory_order_relaxed))
             {
                 // One tap per whole notch (K, Nov 28: too sensitive in the shop's lists; a wheel that reports a notch in
                 // parts gave a tap per part). A turn the other way drops what the last way had queued.
@@ -2831,6 +2836,11 @@ namespace ps2_host_input
         g_ignoredMouseButton = -1;
         g_mouseMoved = false;
         recordMouseCameraInput({}, false);
+    }
+
+    void setMouseOff(bool off)
+    {
+        g_mouseOff.store(off, std::memory_order_relaxed);
     }
 
     void setBlocked(bool blocked)

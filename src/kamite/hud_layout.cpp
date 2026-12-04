@@ -479,7 +479,9 @@ namespace kamite::hud
             // Co-op: player 2's bar, the player bar drawn a second time (coop.cpp secondBar), above player 1's.
             // Co-op: both players' bars smaller and side by side (coop.cpp barLayout; player 2's is the bar drawn a
             // second time). Scaled about P1's bar's bottom-left corner, in the same screen units as the nudge above.
-            if (g_ctx.active && g_ctx.key == kPlayerBar)
+            // A full-width draw in the bar's pass (a level-up flash) is neither measured nor moved: it had stretched the
+            // measured bar and pushed player 2's far to the right.
+            if (g_ctx.active && g_ctx.key == kPlayerBar && x1 - x0 < 0.9f * width)
             {
                 const bool p2 = coop::hudP2Pass();
                 if (!p2)

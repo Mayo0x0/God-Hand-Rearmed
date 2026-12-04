@@ -202,13 +202,27 @@ namespace ps2x::savestate
         post(Request{true, std::move(path)});
     }
 
+    namespace
+    {
+        std::atomic<bool> g_quickBlocked{false};
+    }
+
+    void setQuickBlocked(bool blocked)
+    {
+        g_quickBlocked.store(blocked, std::memory_order_relaxed);
+    }
+
     void requestQuickSave()
     {
+        if (g_quickBlocked.load(std::memory_order_relaxed))
+            return notify("Quick save is off in multiplayer");
         requestSave(quickSlotPath());
     }
 
     void requestQuickLoad()
     {
+        if (g_quickBlocked.load(std::memory_order_relaxed))
+            return notify("Quick load is off in multiplayer");
         requestLoad(quickSlotPath());
     }
 
