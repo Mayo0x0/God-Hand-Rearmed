@@ -121,6 +121,7 @@ set(KAMITE_HOST_SOURCES
     kamite/ini_file.cpp
     kamite/counter_finder.cpp
     kamite/test_mode.cpp
+    kamite/test_control.cpp
     kamite/message_guard.cpp
     kamite/bone_tweaks.cpp
     kamite/pc_sampler.cpp

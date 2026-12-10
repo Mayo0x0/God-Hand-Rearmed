@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace kamite::netplay
 {
@@ -28,4 +29,6 @@ namespace kamite::netplay
     // scePadRead's copy (test_mode.cpp padReadCopy): the frame's agreed status bytes 2..19 for port 0 (player 1) and
     // port 1 (player 2). False: not in a session, the game's own read stays.
     bool padRead(uint32_t port, uint32_t slot, uint8_t *status);
+    // The test control port's status line (test_control.cpp): role, phase, lockstep frame, desync. Any thread (a racy read).
+    [[nodiscard]] std::string statusText();
 }

@@ -22,6 +22,7 @@
 // played at 30 merges each pair of samples (a button pressed in either counts, the sticks take the later), so no tap
 // is lost.
 #include "kamite/test_mode.h"
+#include "kamite/test_control.h"
 #include "kamite/coop.h"
 #include "kamite/netplay.h"
 #include "kamite/paths.h"
@@ -1634,6 +1635,7 @@ namespace kamite::test_mode
             if (port == 1u && slot == 0u)
             {
                 kamite::coop::testPad2(state); // KAMITE_COOP_TEST_P2: scripted controller 2 (coop.cpp)
+                kamite::test_control::padTap(1u, state); // KAMITE_TEST_PORT
                 kamite::netplay::padTap(1u, state);
             }
             if (port != 0u || slot != 0u)
@@ -1643,6 +1645,7 @@ namespace kamite::test_mode
                 ps2x::iop::PadInputState &state;
                 ~Local() { kamite::netplay::padTap(0u, state); }
             } local{state};
+            kamite::test_control::padTap(0u, state); // KAMITE_TEST_PORT: before the scripted run, which may override it
             std::lock_guard<std::mutex> lock(g_mutex);
             Run &run = g_run;
             if (run.phase == Run::Phase::Off)
@@ -1840,6 +1843,7 @@ namespace kamite::test_mode
     void install(PS2Runtime &, const fs::path &exeDir)
     {
         g_exeDir = exeDir;
+        test_control::install(); // KAMITE_TEST_PORT
         ps2xRegisterHostHook("km_test_pad_read_entry", &padReadEntry);
         ps2xRegisterHostHook("km_test_pad_read_copy", &padReadCopy);
         ps2xSetPatchFlag("test_cases", true); // always: the hooks check the recorder / replay state themselves
@@ -1893,6 +1897,7 @@ namespace kamite::test_mode
 
     void onFrame(uint8_t *rdram, R5900Context *, PS2Runtime *runtime)
     {
+        test_control::onFrame(rdram); // KAMITE_TEST_PORT
         std::lock_guard<std::mutex> lock(g_mutex); // the tap on the IOP thread waits while a frame is handled
         if (g_run.phase == Run::Phase::Off)
             recorderFrame(rdram);

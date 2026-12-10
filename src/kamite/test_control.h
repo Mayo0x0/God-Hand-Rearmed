@@ -1,0 +1,29 @@
+#pragma once
+
+// The test control port (dev-only): KAMITE_TEST_PORT=<port> opens a text port on 127.0.0.1 through which a script
+// (tools/test_control/ghrctl.py) plays the pads, takes pictures of the screen and reads the game's state, one command
+// a line, one answer a line. For testing co-op and netplay with two instances on one PC without anyone at the keys.
+//
+//   pad <1|2> <buttons|none> [lx=<-1..1>] [ly=..] [rx=..] [ry=..] [frames=<n>]   hold (frames=0: until the next pad)
+//   release [1|2]                     back to the real controller
+//   wait <frames>                     answers after that many game frames
+//   shot <path>                       the GS image as a BMP (PCSX2's GS)
+//   status                            frame, room, both players' positions, netplay
+//   peek <hex address> <bytes>        guest memory as hex (at most 4096 bytes)
+//
+// Buttons: cross circle square triangle l1 r1 l2 r2 l3 r3 start select up down left right, joined with ','.
+// Pad 1 is this machine's player (in netplay: the local one); pad 2 is controller 2 (local co-op only).
+
+#include "ps2x/iop/iop_pad.h"
+
+#include <cstdint>
+
+namespace kamite::test_control
+{
+    // test_mode::install: opens the port when KAMITE_TEST_PORT is set.
+    void install();
+    // test_mode::onFrame, once a game frame (game thread).
+    void onFrame(uint8_t *rdram);
+    // test_mode's pad tap (IOP thread), before netplay takes the local pad: the held pad replaces the controller's.
+    void padTap(uint32_t port, ps2x::iop::PadInputState &state);
+}

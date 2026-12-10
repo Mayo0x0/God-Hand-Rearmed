@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/gs/gs_aspect.h"
 #include "runtime/gs/gs_shader_notice.h"
+#include "runtime/gs/gs_snapshot.h"
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +64,21 @@ namespace
 #endif
 
     const Pcsx2GsApi *g_api = nullptr;
+    std::mutex g_snapshotMutex; // ps2x::gs::requestSnapshot (any thread) against the present (GS thread)
+    std::string g_snapshotPath;
+    std::atomic<uint64_t> g_snapshotsTaken{0};
+    void TakeRequestedSnapshot()
+    {
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lock(g_snapshotMutex);
+            path.swap(g_snapshotPath);
+        }
+        if (path.empty())
+            return;
+        g_api->snapshot(path.c_str());
+        g_snapshotsTaken.fetch_add(1u);
+    }
     void(__cdecl *g_setAspect)(uint32_t) = nullptr; // pcsx2gs_set_aspect, when the DLL has it
     void(__cdecl *g_setOption)(const char *, const char *) = nullptr; // pcsx2gs_set_option, when the DLL has it
     void(__cdecl *g_setOverlay)(const float *, const uint32_t *, uint32_t) = nullptr; // pcsx2gs_set_overlay, when the DLL has it
@@ -1241,6 +1257,7 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
         const std::string path = (std::filesystem::path(snapshotDir) / ("field-" + std::to_string(m_fields) + ".bmp")).string();
         g_api->snapshot(path.c_str());
     }
+    TakeRequestedSnapshot();
 }
 
 void ps2x::gs::setAspect(Aspect aspect)
@@ -1249,7 +1266,21 @@ void ps2x::gs::setAspect(Aspect aspect)
         g_setAspect(aspect == Aspect::Force4_3 ? 3u : aspect == Aspect::Stretch ? 2u : aspect == Aspect::R16_9 ? 1u : 0u);
 }
 
+bool ps2x::gs::requestSnapshot(const std::string &path)
+{
+    if (!g_api || !GSPcsx2Backend::Active())
+        return false;
+    std::lock_guard<std::mutex> lock(g_snapshotMutex);
+    g_snapshotPath = path;
+    return true;
+}
+
+uint64_t ps2x::gs::snapshotsTaken() { return g_snapshotsTaken.load(); }
+
 #else // no pcsx2gs_api.h: the built-in GS only
+
+bool ps2x::gs::requestSnapshot(const std::string &) { return false; }
+uint64_t ps2x::gs::snapshotsTaken() { return 0u; }
 
 void ps2x::gs::setAspect(Aspect) {}
 // F10 (ps2_runtime.cpp): the GIF dump is the PCSX2 renderer's; the built-in GS has none.

@@ -838,6 +838,13 @@ namespace kamite::netplay
         std::memcpy(g_local.data(), status + 2, kBytes);
     }
 
+    std::string statusText()
+    {
+        static const char *const kPhases[] = {"off", "waiting", "saving", "loading", "running", "over"};
+        return "net=" + std::to_string(g_role) + " phase=" + kPhases[static_cast<int>(g_phase)] + " netframe=" +
+               std::to_string(g_frame) + " desync=" + (g_desync ? "1" : "0");
+    }
+
     bool padRead(uint32_t port, uint32_t slot, uint8_t *status)
     {
         if (!g_inject || slot != 0u || port > 1u)

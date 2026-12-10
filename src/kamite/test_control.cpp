@@ -1,0 +1,376 @@
+// The test control port (test_control.h): a thread answering one connection at a time on 127.0.0.1.
+#include "kamite/test_control.h"
+#include "kamite/coop.h"
+#include "kamite/game_layout.h"
+#include "kamite/log.h"
+#include "kamite/netplay.h"
+#include "runtime/gs/gs_snapshot.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+
+namespace kamite::test_control
+{
+    namespace
+    {
+#if defined(_WIN32)
+        using Sock = SOCKET;
+        constexpr Sock kNoSock = INVALID_SOCKET;
+        void closeSock(Sock s) { closesocket(s); }
+#else
+        using Sock = int;
+        constexpr Sock kNoSock = -1;
+        void closeSock(Sock s) { close(s); }
+#endif
+        constexpr uint32_t kRamMask = 0x1FFFFFFu;
+
+        struct Held
+        {
+            bool on = false;
+            ps2x::iop::PadInputState state{};
+            uint32_t frames = 0; // left; 0 = until the next pad command
+        };
+
+        std::mutex g_mutex;
+        std::condition_variable g_cv;
+        Held g_pad[2];
+        uint32_t g_frames = 0;              // game frames since boot (onFrame)
+        std::atomic<uint8_t *> g_rdram{nullptr};
+
+        uint32_t ram32(const uint8_t *rdram, uint32_t address)
+        {
+            uint32_t v;
+            std::memcpy(&v, rdram + (address & kRamMask & ~3u), 4);
+            return v;
+        }
+
+        // An object's live position (GameObj +0xF0, a cVec *), "x,y,z" or "-".
+        std::string position(const uint8_t *rdram, uint32_t object)
+        {
+            if (object == 0u)
+                return "-";
+            const uint32_t pos = ram32(rdram, object + 0xF0u);
+            if (pos == 0u)
+                return "-";
+            float v[3];
+            std::memcpy(v, rdram + (pos & kRamMask & ~3u), sizeof(v));
+            char text[96];
+            std::snprintf(text, sizeof(text), "%.1f,%.1f,%.1f", v[0], v[1], v[2]);
+            return text;
+        }
+
+        float axisValue(const std::string &text)
+        {
+            return std::max(-1.0f, std::min(1.0f, std::strtof(text.c_str(), nullptr)));
+        }
+
+        uint8_t axisByte(float v) { return static_cast<uint8_t>(std::lround(127.5f + v * 127.5f)); }
+
+        bool setButtons(const std::string &list, ps2x::iop::PadInputState &state)
+        {
+            using namespace ps2x::iop;
+            struct Name
+            {
+                const char *name;
+                uint16_t bit;
+                int pressure; // PadPressure index or -1
+            };
+            static const Name kNames[] = {
+                {"select", PadButton::Select, -1},
+                {"l3", PadButton::L3, -1},
+                {"r3", PadButton::R3, -1},
+                {"start", PadButton::Start, -1},
+                {"up", PadButton::Up, static_cast<int>(PadPressure::Up)},
+                {"right", PadButton::Right, static_cast<int>(PadPressure::Right)},
+                {"down", PadButton::Down, static_cast<int>(PadPressure::Down)},
+                {"left", PadButton::Left, static_cast<int>(PadPressure::Left)},
+                {"l2", PadButton::L2, static_cast<int>(PadPressure::L2)},
+                {"r2", PadButton::R2, static_cast<int>(PadPressure::R2)},
+                {"l1", PadButton::L1, static_cast<int>(PadPressure::L1)},
+                {"r1", PadButton::R1, static_cast<int>(PadPressure::R1)},
+                {"triangle", PadButton::Triangle, static_cast<int>(PadPressure::Triangle)},
+                {"circle", PadButton::Circle, static_cast<int>(PadPressure::Circle)},
+                {"cross", PadButton::Cross, static_cast<int>(PadPressure::Cross)},
+                {"square", PadButton::Square, static_cast<int>(PadPressure::Square)},
+            };
+            if (list == "none")
+                return true;
+            std::stringstream in(list);
+            std::string item;
+            while (std::getline(in, item, ','))
+            {
+                const Name *found = nullptr;
+                for (const Name &n : kNames)
+                    if (item == n.name)
+                        found = &n;
+                if (!found)
+                    return false;
+                state.buttons |= found->bit;
+                if (found->pressure >= 0)
+                    state.pressure[static_cast<size_t>(found->pressure)] = 0xFFu;
+            }
+            return true;
+        }
+
+        std::string commandPad(std::istringstream &in)
+        {
+            int player = 0;
+            std::string buttons;
+            in >> player >> buttons;
+            if ((player != 1 && player != 2) || buttons.empty())
+                return "error: pad <1|2> <buttons|none> [lx= ly= rx= ry= frames=]";
+            Held held;
+            held.on = true;
+            held.state.connected = true;
+            if (!setButtons(buttons, held.state))
+                return "error: unknown button in " + buttons;
+            std::string option;
+            while (in >> option)
+            {
+                const size_t eq = option.find('=');
+                const std::string key = option.substr(0, eq), value = eq == std::string::npos ? "" : option.substr(eq + 1);
+                if (key == "lx")
+                    held.state.leftX = axisByte(axisValue(value));
+                else if (key == "ly")
+                    held.state.leftY = axisByte(axisValue(value));
+                else if (key == "rx")
+                    held.state.rightX = axisByte(axisValue(value));
+                else if (key == "ry")
+                    held.state.rightY = axisByte(axisValue(value));
+                else if (key == "frames")
+                    held.frames = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+                else
+                    return "error: unknown option " + option;
+            }
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_pad[player - 1] = held;
+            return "ok";
+        }
+
+        // Answers after `frames` game frames (or "error" if the game stops counting for 30 s: a load, a hang).
+        std::string commandWait(uint32_t frames)
+        {
+            std::unique_lock<std::mutex> lock(g_mutex);
+            const uint32_t until = g_frames + frames;
+            uint32_t seen = g_frames;
+            while (static_cast<int32_t>(g_frames - until) < 0)
+            {
+                if (!g_cv.wait_for(lock, std::chrono::seconds(30), [&] { return g_frames != seen; }))
+                    return "error: no game frame for 30 s (frame " + std::to_string(g_frames) + ")";
+                seen = g_frames;
+            }
+            return "ok frame=" + std::to_string(g_frames);
+        }
+
+        std::string commandShot(const std::string &path)
+        {
+            if (path.empty())
+                return "error: shot <path>";
+            const uint64_t before = ps2x::gs::snapshotsTaken();
+            if (!ps2x::gs::requestSnapshot(path))
+                return "error: no PCSX2 GS (Renderer=pcsx2)";
+            for (int i = 0; i < 500; ++i) // 5 s: the GS presents at least every few fields
+            {
+                if (ps2x::gs::snapshotsTaken() != before)
+                    return "ok " + path; // handed to the GS; the file follows shortly (ghrctl.py waits for it)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return "error: the GS took no picture in 5 s";
+        }
+
+        std::string commandStatus()
+        {
+            const uint8_t *rdram = g_rdram.load();
+            uint32_t frames;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                frames = g_frames;
+            }
+            std::ostringstream out;
+            out << "ok frames=" << frames;
+            if (rdram)
+            {
+                namespace GW = game::GameWork;
+                char room[16];
+                uint16_t r;
+                std::memcpy(&r, rdram + GW::kAddress + GW::kRoom, 2);
+                std::snprintf(room, sizeof(room), "%04X", r);
+                out << " gameframe=" << ram32(rdram, GW::kAddress + GW::kFrameCount) << " room=" << room
+                    << " p1=" << position(rdram, ram32(rdram, GW::kAddress + GW::kPlayerObj))
+                    << " p2=" << position(rdram, coop::player2Object());
+            }
+            out << ' ' << netplay::statusText();
+            return out.str();
+        }
+
+        std::string commandPeek(std::istringstream &in)
+        {
+            std::string addressText;
+            uint32_t bytes = 0;
+            in >> addressText >> bytes;
+            const uint8_t *rdram = g_rdram.load();
+            if (!rdram)
+                return "error: the game has not started";
+            const uint32_t address = static_cast<uint32_t>(std::strtoul(addressText.c_str(), nullptr, 16)) & kRamMask;
+            bytes = std::min(bytes, 4096u);
+            if (address + bytes > kRamMask + 1u)
+                return "error: past the end of RAM";
+            std::string out = "ok ";
+            char hex[3];
+            for (uint32_t i = 0; i < bytes; ++i)
+            {
+                std::snprintf(hex, sizeof(hex), "%02x", rdram[address + i]);
+                out += hex;
+            }
+            return out;
+        }
+
+        std::string answer(const std::string &line)
+        {
+            std::istringstream in(line);
+            std::string command;
+            in >> command;
+            if (command == "pad")
+                return commandPad(in);
+            if (command == "release")
+            {
+                int player = 0;
+                in >> player;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                for (int p = 0; p < 2; ++p)
+                    if (player == 0 || player == p + 1)
+                        g_pad[p] = {};
+                return "ok";
+            }
+            if (command == "wait")
+            {
+                uint32_t frames = 0;
+                in >> frames;
+                return commandWait(frames);
+            }
+            if (command == "shot")
+            {
+                std::string path;
+                std::getline(in >> std::ws, path);
+                return commandShot(path);
+            }
+            if (command == "status")
+                return commandStatus();
+            if (command == "peek")
+                return commandPeek(in);
+            return "error: unknown command " + command;
+        }
+
+        void serve(Sock client)
+        {
+            std::string buffer;
+            char chunk[1024];
+            for (;;)
+            {
+                const int got = recv(client, chunk, sizeof(chunk), 0);
+                if (got <= 0)
+                    return;
+                buffer.append(chunk, static_cast<size_t>(got));
+                size_t end;
+                while ((end = buffer.find('\n')) != std::string::npos)
+                {
+                    std::string line = buffer.substr(0, end);
+                    buffer.erase(0, end + 1);
+                    if (!line.empty() && line.back() == '\r')
+                        line.pop_back();
+                    if (line.empty())
+                        continue;
+                    const std::string reply = answer(line) + "\n";
+                    if (send(client, reply.data(), static_cast<int>(reply.size()), 0) <= 0)
+                        return;
+                }
+            }
+        }
+    }
+
+    void install()
+    {
+        const char *value = std::getenv("KAMITE_TEST_PORT");
+        if (!value || !*value)
+            return;
+        const int port = std::atoi(value);
+#if defined(_WIN32)
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+        Sock listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(static_cast<uint16_t>(port));
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // this PC only
+        if (listener == kNoSock || bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+            listen(listener, 4) != 0)
+        {
+            KM_ERROR(Game, "test control: cannot open 127.0.0.1:" << port);
+            if (listener != kNoSock)
+                closeSock(listener);
+            return;
+        }
+        KM_INFO(Game, "test control: listening on 127.0.0.1:" << port);
+        std::thread([listener] {
+            for (;;)
+            {
+                const Sock client = accept(listener, nullptr, nullptr);
+                if (client == kNoSock)
+                    return;
+                std::thread([client] {
+                    serve(client);
+                    closeSock(client);
+                }).detach();
+            }
+        }).detach();
+    }
+
+    void onFrame(uint8_t *rdram)
+    {
+        g_rdram.store(rdram);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        ++g_frames;
+        for (Held &held : g_pad)
+            if (held.on && held.frames != 0u && --held.frames == 0u)
+            {
+                held.state = {}; // the hold is over: a neutral pad (release gives the controller back)
+                held.state.connected = true;
+            }
+        g_cv.notify_all();
+    }
+
+    void padTap(uint32_t port, ps2x::iop::PadInputState &state)
+    {
+        if (port > 1u)
+            return;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_pad[port].on)
+            state = g_pad[port].state;
+    }
+}
