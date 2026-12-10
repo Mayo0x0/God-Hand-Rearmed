@@ -1586,6 +1586,7 @@ namespace kamite::coop
     }
 
     uint32_t player2Object() { return g_p2; }
+    uint32_t player1Object() { return player1(); }
 
     namespace
     {

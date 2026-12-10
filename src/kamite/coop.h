@@ -13,6 +13,8 @@ namespace kamite::coop
     float cameraZoom();
     // Player 2's Gene (guest address), 0 = none. Game thread.
     uint32_t player2Object();
+    // Player 1's Gene, also while player 2 leads (his roulette: GameWork's player is P2 then). Game thread.
+    uint32_t player1Object();
     // Extra camera pitch (radians, more = from higher) for the overview mode. Game thread.
     float cameraPitchAdd();
     // True while player 2's health bar is drawn (the second pass of cCockPlBar trans): hud_layout shifts its quads.

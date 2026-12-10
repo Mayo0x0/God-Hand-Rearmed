@@ -61,6 +61,7 @@ namespace kamite::test_control
         Held g_pad[2];
         uint32_t g_frames = 0;              // game frames since boot (onFrame)
         std::atomic<uint8_t *> g_rdram{nullptr};
+        std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
         {
@@ -221,8 +222,13 @@ namespace kamite::test_control
                 std::memcpy(&r, rdram + GW::kAddress + GW::kRoom, 2);
                 std::snprintf(room, sizeof(room), "%04X", r);
                 out << " gameframe=" << ram32(rdram, GW::kAddress + GW::kFrameCount) << " room=" << room
-                    << " p1=" << position(rdram, ram32(rdram, GW::kAddress + GW::kPlayerObj))
+                    << " p1=" << position(rdram, g_p1Object.load())
                     << " p2=" << position(rdram, coop::player2Object());
+                // screen: the open sub screen (-1 none, 0 the pause menu); controls: 0 while the game has them off
+                // (STP_KEY: cutscenes, talks)
+                const uint32_t sub = ram32(rdram, game::SubScr::kPointer);
+                out << " screen=" << (sub ? static_cast<int32_t>(ram32(rdram, sub + game::SubScr::kKind)) : -1)
+                    << " controls=" << ((ram32(rdram, GW::kAddress + GW::kFlags5D8) & game::Stp::kKey) ? 0 : 1);
             }
             out << ' ' << netplay::statusText();
             return out.str();
@@ -354,6 +360,8 @@ namespace kamite::test_control
     void onFrame(uint8_t *rdram)
     {
         g_rdram.store(rdram);
+        const uint32_t p1 = coop::player1Object(); // 0 before co-op has seen a player
+        g_p1Object.store(p1 ? p1 : ram32(rdram, game::GameWork::kAddress + game::GameWork::kPlayerObj));
         std::lock_guard<std::mutex> lock(g_mutex);
         ++g_frames;
         for (Held &held : g_pad)

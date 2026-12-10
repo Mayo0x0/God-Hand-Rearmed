@@ -2,8 +2,11 @@
 """Drive GHR instances through their test control port (src/kamite/test_control.h), e.g. two netplay instances on one PC.
 
   python ghrctl.py pair [--seconds 1800] [--window] [--relay host:port --room N] [--logs DIR]
+                        [--env K=V] [--host-env K=V] [--join-env K=V]
       starts a host (port 7801) and a joining player 2 (port 7802) from build/port/bin and waits until both end;
       the memory card and coop_p2.dat the two share are put back afterwards. Run it in the background.
+  python ghrctl.py solo [the same options]
+      one instance with local co-op (KAMITE_COOP=1) on port 7801: pad 2 is controller 2.
   python ghrctl.py <port> <command ...>
       one command, prints the answer: pad 1 cross frames=4 | release | wait 60 | status | peek 7474a0 16
   python ghrctl.py <port> shot <file.png>
@@ -63,8 +66,9 @@ def shot(port, png):
     return "ok " + png
 
 
-def pair(args):
+def pair(args, solo=False):
     seconds, window, relay, room, logs = 1800, False, "", "", os.path.join(BIN, "logs")
+    extra = {"both": {}, "host": {}, "join": {}}
     i = 0
     while i < len(args):
         a = args[i]
@@ -78,6 +82,10 @@ def pair(args):
             room, i = args[i + 1], i + 1
         elif a == "--logs":
             logs, i = args[i + 1], i + 1
+        elif a in ("--env", "--host-env", "--join-env"):
+            key, _, value = args[i + 1].partition("=")
+            extra[{"--env": "both", "--host-env": "host", "--join-env": "join"}[a]][key] = value
+            i += 1
         else:
             sys.exit("unknown option " + a)
         i += 1
@@ -90,10 +98,18 @@ def pair(args):
         shutil.copy2(p, b)
     base = ["GHR.exe", "--iso", iso, "--time-limit", str(seconds)] + ([] if window else ["--headless"])
     roles = [("host", "host", PORTS[0]), ("join", "join" if relay else "join:127.0.0.1", PORTS[1])]
+    if solo:
+        roles = [("solo", "", PORTS[0])]
     procs = []
     try:
         for name, net, port in roles:
-            env = dict(os.environ, KAMITE_NET=net, KAMITE_TEST_PORT=str(port), KAMITE_SKIP_INTRO="1")
+            env = dict(os.environ, KAMITE_TEST_PORT=str(port), KAMITE_SKIP_INTRO="1")
+            if net:
+                env["KAMITE_NET"] = net
+            else:
+                env["KAMITE_COOP"] = "1"
+            env.update(extra["both"])
+            env.update(extra[name] if name in extra else {})
             if relay:
                 env.update(KAMITE_NET_RELAY=relay, KAMITE_NET_ROOM=room or "4711")
             out = open(os.path.join(logs, "ghrctl_%s.log" % name), "w")
@@ -114,8 +130,8 @@ def pair(args):
 
 
 def main():
-    if len(sys.argv) >= 2 and sys.argv[1] == "pair":
-        return pair(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("pair", "solo"):
+        return pair(sys.argv[2:], solo=sys.argv[1] == "solo")
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     port = int(sys.argv[1])

@@ -313,7 +313,8 @@ namespace kamite::netplay
                 x.ram(0x3C3D08u, 4u);        // the twister's index
                 x.ram(0x754250u, 624u * 4u); // and its state
             });
-            const uint32_t p1 = rd32(0x747A94u), p2 = coop::player2Object();
+            // co-op's P1: GameWork's player (0x747A94) is P2 while P2 leads (his roulette), and P1 went unchecked
+            const uint32_t p1 = coop::player1Object() ? coop::player1Object() : rd32(0x747A94u), p2 = coop::player2Object();
             part("p1", [&](Digest &x) { addObject(x, p1); });
             part("p2", [&](Digest &x) { addObject(x, p2); });
             part("save", [](Digest &x) { x.ram(rd32(0x569B70u), 0x288u); }); // gold, level, items, vital

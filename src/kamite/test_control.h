@@ -8,7 +8,7 @@
 //   release [1|2]                     back to the real controller
 //   wait <frames>                     answers after that many game frames
 //   shot <path>                       the GS image as a BMP (PCSX2's GS)
-//   status                            frame, room, both players' positions, netplay
+//   status                            frame, room, both players' positions, open screen, controls, netplay
 //   peek <hex address> <bytes>        guest memory as hex (at most 4096 bytes)
 //
 // Buttons: cross circle square triangle l1 r1 l2 r2 l3 r3 start select up down left right, joined with ','.
