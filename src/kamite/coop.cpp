@@ -1415,7 +1415,7 @@ namespace kamite::coop
             return false;
         }
 
-        // KAMITE_COOP_TEST_JUMP=frame:room:index,... (game frames since boot, room in hex): forced room jumps through
+        // KAMITE_COOP_TEST_JUMP=frame:room:index,... (game frames since boot; online the game's frame count; room in hex): forced room jumps through
         // debug_tools (the game's own door jump), for headless tests of room changes and cutscenes. A jump the game
         // refuses (Gene not in play) is tried again each frame.
         struct TestJump
@@ -1574,12 +1574,15 @@ namespace kamite::coop
             std::memcpy(g_ram + ((coreData() + 0x1Cu) & PS2_RAM_MASK), &pts, 2);
             KM_INFO(Game, "coop: test level points " << pts);
         }
-        if (!g_jumps.empty() && g_frame >= g_jumps.front().frame)
+        // Online the game's own frame count (in the state, the same on both machines at the same lockstep frame): the
+        // jump comes on the same frame on both. Offline the frames since boot.
+        const uint32_t jumpFrame = netplay::localPlayer() ? rd32(work::kAddress + work::kFrameCount) : g_frame;
+        if (!g_jumps.empty() && jumpFrame >= g_jumps.front().frame)
         {
             const TestJump j = g_jumps.front();
             if (debug_tools::jumpTo(rdram, ctx, runtime, j.room, j.index))
             {
-                KM_INFO(Game, "coop: test jump to r" << std::hex << j.room << ":" << std::dec << int(j.index) << " at frame " << g_frame);
+                KM_INFO(Game, "coop: test jump to r" << std::hex << j.room << ":" << std::dec << int(j.index) << " at frame " << jumpFrame);
                 g_jumps.erase(g_jumps.begin());
             }
         }

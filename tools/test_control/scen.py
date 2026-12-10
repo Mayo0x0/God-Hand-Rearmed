@@ -6,6 +6,8 @@ with `ghrctl.py solo` (add --solo).
   python scen.py status                both instances' status lines
   python scen.py side <name>           both screens side by side in <name>.png (Pillow)
   python scen.py fight <seconds> <n>   random play on both pads, both status lines every n seconds
+  python scen.py soak <minutes>        random play, cutscenes skipped from the host, every 30 s both status lines
+                                       with each instance's game frames per second
 
 Pictures go to build/port/bin/logs/ghrctl (KAMITE_GHRCTL_OUT to change).
 """
@@ -136,6 +138,65 @@ def fight(seconds, every):
         t.join()
 
 
+def soak(minutes):
+    """Random play for a long run; the host skips cutscenes (Start only while the controls are off)."""
+    import random
+    import threading
+    ports = [H, J] if "--solo" not in sys.argv else [H]
+    stop = [False]
+
+    def play(port):
+        r = random.Random(port)
+        while not stop[0]:
+            try:
+                if port == H:
+                    s = status(H)
+                    if s.get("screen") == "3":  # the stage map: CONTINUE (below SAVE after a stage, on top after a load)
+                        press(H, "cross", wait=120)
+                        if status(H).get("screen") == "12":  # that was SAVE: back out (Circle, Yes), then the next row
+                            press(H, "circle", wait=40)
+                            press(H, "left", wait=20)
+                            press(H, "cross", wait=120)
+                            press(H, "down", wait=20)
+                            press(H, "cross", wait=120)
+                        continue
+                    if s.get("screen") not in ("-1", "3", None):  # another screen (save, shop...): back out
+                        press(H, "circle", wait=40)
+                        continue
+                    if s.get("controls") == "0":  # a cutscene
+                        press(H, "start", wait=30)
+                        continue
+                b = r.choice(["square", "triangle", "square", "cross", "none", "circle", "r1", "l1"])
+                ask(port, "pad 1 %s lx=%d ly=%d frames=8" % (b, r.choice([-1, 0, 0, 1]), r.choice([-1, 0, 1, 0])))
+                ask(port, "wait 10")
+            except OSError:
+                time.sleep(1)
+
+    threads = [threading.Thread(target=play, args=(p,)) for p in ports]
+    for t in threads:
+        t.start()
+    last = {}
+    end = time.time() + minutes * 60
+    while time.time() < end:
+        time.sleep(30)
+        now = time.time()
+        for p in ports:
+            try:
+                s = status(p)
+            except OSError as e:
+                print(p, e, flush=True)
+                continue
+            frames = int(s.get("frames", 0))
+            fps = ""
+            if p in last:
+                fps = "%.1f" % ((frames - last[p][1]) / (now - last[p][0]))
+            last[p] = (now, frames)
+            print(time.strftime("%H:%M:%S"), p, "fps=" + fps, " ".join("%s=%s" % kv for kv in s.items()), flush=True)
+    stop[0] = True
+    for t in threads:
+        t.join()
+
+
 if __name__ == "__main__":
     step = sys.argv[1]
     ports = [H, J] if "--solo" not in sys.argv else [H]
@@ -149,5 +210,7 @@ if __name__ == "__main__":
             print(p, ask(p, "status"))
     elif step == "side":
         side(sys.argv[2], ports)
+    elif step == "soak":
+        soak(float(sys.argv[2]))
     elif step == "fight":
         fight(int(sys.argv[2]), int(sys.argv[3]))
