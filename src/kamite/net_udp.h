@@ -16,6 +16,8 @@ namespace kamite::netplay::udp
     bool open(bool host, const std::string &relay, uint32_t room, int timeoutSeconds);
     // The host's open failed because the relay gives the room code to another host ("Room code in use.").
     bool roomTaken();
+    // The game is closing: tells the other machine at once (it would wait 20 s of silence otherwise).
+    void bye();
     // Blocking; false once the link is gone (nothing heard for 20 s).
     bool write(const void *data, size_t size);
     bool read(void *data, size_t size);

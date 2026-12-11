@@ -136,6 +136,7 @@ namespace
     // Nothing in a DLL holds data that must reach the disk (saves are written when the game saves).
     [[noreturn]] void endProcess(int code)
     {
+        kamite::netplay::shutdown(); // through the relay: the other machine hears it now, not after 20 s of silence
         std::cout.flush();
         std::fflush(nullptr);
 #if defined(_WIN32)

@@ -680,7 +680,8 @@ namespace kamite::coop
                 const int32_t gold = std::clamp<int32_t>(p1Now + (known ? p2Then - p1Then : 0), 0, 999999);
                 std::memcpy(g_p2Data + 0x20u, &gold, 4);
                 std::memcpy(g_p2Data + 0x84u, g_p2Data + 0x80u, 4); // a new session starts with full vital (the file keeps the last)
-                KM_INFO(Game, "coop: player 2's data from " << (fromState ? std::string("the host's state") : p2DataPath().string()));
+                KM_INFO(Game, "coop: player 2's data from " << (fromState ? std::string("the host's state") : p2DataPath().string())
+                                                            << " (gold " << gold << ")");
             }
             else
             {
@@ -1480,7 +1481,9 @@ namespace kamite::coop
                 g_p2 = 0;
                 g_p2BarOf = 0;
                 g_target.clear();
-                KM_INFO(Game, "coop: player 2 left (data saved)");
+                int32_t gold;
+                std::memcpy(&gold, g_p2Data + 0x20u, 4);
+                KM_INFO(Game, "coop: player 2 left (data " << (netplay::localPlayer() == 2 ? "kept by the host" : "saved") << ", gold " << gold << ")");
                 return;
             }
             g_wantP2 = true;

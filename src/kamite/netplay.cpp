@@ -20,6 +20,7 @@
 #include "runtime/ps2_hotkeys.h"
 #include "runtime/ps2_save_state.h"
 #include "ps2_host_input.h"
+#include "miniz.h"
 
 // After the runtime's headers: windows.h defines EXCEPTION_BREAKPOINT and the like, which ps2_runtime.h has as names.
 #if defined(_WIN32)
@@ -41,6 +42,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -74,9 +76,13 @@ namespace kamite::netplay
         {
             kSettings = 1, // host -> join, at connect: "NAME=value" or "NAME" (unset) lines
             kReady = 2,    // join -> host: the game loop runs, send the state (again: a resync, the NetResync key)
-            kState = 3,    // host -> join: u32 size, the state file, u32 size, memory card 1 (0: none), u32 first frame
+            kState = 3,    // host -> join: u32 size, the state file, u32 size, memory card 1 (0: none), u32 first frame,
+                           // u32 input delay
             kInput = 4,    // u32 frame, 18 status bytes: this machine's pad for that frame
-            kHash = 5      // u32 frame, u64 digest
+            kHash = 5,     // u32 frame, u64 digest
+            kStateZ = 6,   // host -> join: u32 size, kState's payload deflated (miniz level 1: 54 MB to about 7)
+            kPing = 7,     // host -> join at connect: u64 the host's clock; the join sends it back as kPong
+            kPong = 8
         };
         constexpr uint32_t kBytes = 18u; // scePadRead's status bytes 2..19: buttons, sticks, pressures
         using Pad = std::array<uint8_t, kBytes>;
@@ -128,8 +134,12 @@ namespace kamite::netplay
         };
         Phase g_phase = Phase::Off;
         uint32_t g_frame = 0, g_count = 0, g_delay = 3;
+        bool g_fixedDelay = false; // KAMITE_NET_DELAY set: else the host picks the delay from the round trips at connect
+        std::vector<double> g_rtts; // host: round trips of this player 2's kPings, seconds (g_mutex)
         uint32_t g_saves = 0, g_loads = 0, g_boot = 0, g_base = 0; // g_base: the first frame after the (re)load
         bool g_sentReady = false, g_desync = false;
+        uint32_t g_desyncs = 0;      // this session's desyncs (status)
+        uint32_t g_lastAutoResync = 0; // g_frame of the last automatic resync request (the join's)
         std::map<uint32_t, Pad> g_mine;
         std::map<uint32_t, uint64_t> g_localHash;
         Pad g_now[2]{};      // the frame's pads: [0] player 1, [1] player 2
@@ -212,11 +222,36 @@ namespace kamite::netplay
             std::string payload;
             while (recvMsg(type, payload))
             {
+                if (type == kPing)
+                {
+                    sendMsg(kPong, payload.data(), static_cast<uint32_t>(payload.size())); // not under g_mutex: sendMsg may take it
+                    continue;
+                }
                 std::lock_guard<std::mutex> lock(g_mutex);
+                if (type == kPong && payload.size() == 8u)
+                {
+                    int64_t sent;
+                    std::memcpy(&sent, payload.data(), 8);
+                    g_rtts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - static_cast<double>(sent) * 1e-9);
+                }
                 if (type == kReady)
                     g_ready = true;
                 else if (type == kState)
                     g_state = std::move(payload);
+                else if (type == kStateZ && payload.size() >= 4u)
+                {
+                    uint32_t size;
+                    std::memcpy(&size, payload.data(), 4);
+                    std::string state(size, '\0');
+                    mz_ulong got = size;
+                    if (size <= (256u << 20) &&
+                        mz_uncompress(reinterpret_cast<unsigned char *>(state.data()), &got,
+                                      reinterpret_cast<const unsigned char *>(payload.data() + 4), static_cast<mz_ulong>(payload.size() - 4u)) == MZ_OK &&
+                        got == size)
+                        g_state = std::move(state);
+                    else
+                        KM_ERROR(Game, "netplay: the host's state did not unpack");
+                }
                 else if (type == kInput && payload.size() == 4u + kBytes)
                 {
                     uint32_t frame;
@@ -404,6 +439,25 @@ namespace kamite::netplay
         }
         fs::path cardPath() { return PS2Runtime::getIoPaths().mcRoot.parent_path() / "Mcd001.ps2"; }
 
+        // The input delay from the round trips at connect: a pad sent at frame f must be at the other machine by frame
+        // f + delay, so one way (half the second-slowest round trip: some jitter, not one outlier) plus 8 ms in frames,
+        // and one more. 2 on a LAN, about 4 at 60 ms. Without samples (none answered yet) it stays as it was.
+        uint32_t pickDelay()
+        {
+            std::vector<double> rtts;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                rtts = g_rtts;
+            }
+            if (rtts.empty())
+                return g_delay;
+            std::sort(rtts.begin(), rtts.end());
+            const double rtt = rtts[rtts.size() >= 2u ? rtts.size() - 2u : 0u];
+            const uint32_t delay = std::clamp(static_cast<uint32_t>(std::ceil((rtt / 2.0 + 0.008) * 60.0)) + 1u, 2u, 10u);
+            KM_INFO(Game, "netplay: round trip " << static_cast<int>(rtt * 1000.0 + 0.5) << " ms (" << rtts.size() << " samples), input delay " << delay << " frames");
+            return delay;
+        }
+
         void startRunning()
         {
             // A resync goes on from a frame past every one still on the wire (g_base): the other's pads and digests for
@@ -491,9 +545,18 @@ namespace kamite::netplay
                     g_state.clear();
                     g_remote.clear();
                     g_remoteHash.clear();
+                    g_rtts.clear();
                 }
                 const std::string text = settingsText();
                 sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
+                std::thread([] { // round trips for the input delay, while player 2's game boots
+                    for (int i = 0; i < 20; ++i)
+                    {
+                        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                        sendMsg(kPing, &now, 8u);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                }).detach();
                 KM_INFO(Game, "netplay: player 2 connected" << (first ? "" : " again"));
                 receiveLoop();
             }
@@ -581,6 +644,18 @@ namespace kamite::netplay
                     KM_ERROR(Game, "netplay: " << line.str());
                     g_snaps.clear();
                     g_desyncFrame = ~0u;
+                    ++g_desyncs;
+                    // The join asks for the host's state at once, as the NetResync key does (KAMITE_NET_AUTO_RESYNC=0: not;
+                    // at most once a minute, so a desync that comes back at once does not loop on state transfers).
+                    static const bool autoResync = [] { const char *v = std::getenv("KAMITE_NET_AUTO_RESYNC"); return !v || *v != '0'; }();
+                    if (autoResync && g_role == 2 && (g_lastAutoResync == 0u || g_frame - g_lastAutoResync >= 3600u))
+                    {
+                        g_lastAutoResync = g_frame;
+                        note("--- automatic resync asked at frame " + std::to_string(g_frame));
+                        KM_INFO(Game, "netplay: out of sync, asking the host for its state");
+                        sendMsg(kReady, nullptr, 0u);
+                    }
+                    ps2x::menu::notify(autoResync ? "Netplay: out of sync, syncing again" : "Netplay: out of sync", 4.0f);
                 }
                 {
                     std::ostringstream line;
@@ -636,7 +711,7 @@ namespace kamite::netplay
         ps2x::savestate::setQuickBlocked(true);
         ps2_host_input::setMouseOff(true);
         if (const char *d = std::getenv("KAMITE_NET_DELAY"); d && *d)
-            g_delay = std::max(1u, std::min(30u, static_cast<uint32_t>(std::strtoul(d, nullptr, 10))));
+            g_delay = std::max(1u, std::min(30u, static_cast<uint32_t>(std::strtoul(d, nullptr, 10)))), g_fixedDelay = true;
         g_local = neutral();
         g_dir = exeDir / "netplay";
         std::error_code ec;
@@ -732,6 +807,12 @@ namespace kamite::netplay
 
     int localPlayer() { return g_role; }
 
+    void shutdown()
+    {
+        if (g_udp && g_role != 0)
+            udp::bye();
+    }
+
     void onFrame(uint8_t *rdram)
     {
         g_ram = rdram;
@@ -762,6 +843,8 @@ namespace kamite::netplay
                 g_base = 0;
                 if (12u + size + card <= state.size())
                     std::memcpy(&g_base, state.data() + 8u + size + card, 4);
+                if (16u + size + card <= state.size())
+                    std::memcpy(&g_delay, state.data() + 12u + size + card, 4); // the host's: both must schedule alike
                 const fs::path file = g_dir / "join.state";
                 std::ofstream(file, std::ios::binary | std::ios::trunc).write(state.data() + 4, size);
                 if (card && 8u + size + card <= state.size())
@@ -818,11 +901,26 @@ namespace kamite::netplay
             msg.append(reinterpret_cast<const char *>(&n), 4);
             msg += card;
             msg.append(reinterpret_cast<const char *>(&g_base), 4);
-            sendMsg(kState, msg.data(), static_cast<uint32_t>(msg.size()));
+            if (!g_fixedDelay)
+                g_delay = pickDelay();
+            msg.append(reinterpret_cast<const char *>(&g_delay), 4);
+            std::string packed(4u + mz_compressBound(static_cast<mz_ulong>(msg.size())), '\0');
+            mz_ulong packedSize = static_cast<mz_ulong>(packed.size() - 4u);
+            n = static_cast<uint32_t>(msg.size());
+            std::memcpy(packed.data(), &n, 4);
+            if (mz_compress2(reinterpret_cast<unsigned char *>(packed.data() + 4), &packedSize,
+                             reinterpret_cast<const unsigned char *>(msg.data()), static_cast<mz_ulong>(msg.size()), 1) == MZ_OK)
+            {
+                packed.resize(4u + packedSize);
+                sendMsg(kStateZ, packed.data(), static_cast<uint32_t>(packed.size()));
+            }
+            else
+                sendMsg(kState, msg.data(), static_cast<uint32_t>(msg.size()));
             g_loads = ps2x::savestate::loadCount();
             ps2x::savestate::requestLoad(g_dir / "host.state"); // both start from the same loaded state
             g_phase = Phase::Loading;
-            KM_INFO(Game, "netplay: state sent to player 2 (" << (state.size() >> 10) << " KB, card " << (card.size() >> 10) << " KB)");
+            KM_INFO(Game, "netplay: state sent to player 2 (" << (state.size() >> 10) << " KB, card " << (card.size() >> 10) << " KB, "
+                                                              << (packed.size() >> 10) << " KB packed)");
             return;
         }
         case Phase::Loading:
@@ -906,7 +1004,8 @@ namespace kamite::netplay
     {
         static const char *const kPhases[] = {"off", "waiting", "saving", "loading", "running", "over"};
         return "net=" + std::to_string(g_role) + " phase=" + kPhases[static_cast<int>(g_phase)] + " netframe=" +
-               std::to_string(g_frame) + " desync=" + (g_desync ? "1" : "0");
+               std::to_string(g_frame) + " desync=" + (g_desync ? "1" : "0") + " desyncs=" + std::to_string(g_desyncs) +
+               " delay=" + std::to_string(g_delay);
     }
 
     bool padRead(uint32_t port, uint32_t slot, uint8_t *status)

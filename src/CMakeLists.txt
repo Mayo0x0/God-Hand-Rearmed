@@ -410,7 +410,7 @@ target_include_directories(kamite PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}/kamite_generated"
     "${KAMITE_GENERATED_DIR}")
-target_link_libraries(kamite PRIVATE kamite_game_code ps2_runtime)
+target_link_libraries(kamite PRIVATE kamite_game_code ps2_runtime miniz) # miniz: libchdr's, netplay's state compression
 target_compile_definitions(kamite PRIVATE KAMITE_RUNTIME_HAS_SET_HEADLESS=${KAMITE_RUNTIME_HAS_SET_HEADLESS})
 
 if(MSVC)

@@ -6,6 +6,7 @@
 #include "kamite/netplay.h"
 #include "runtime/gs/gs_snapshot.h"
 #include "runtime/ps2_game_menu.h"
+#include "ps2_runtime.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -64,6 +65,8 @@ namespace kamite::test_control
         uint32_t g_frames = 0;              // game frames since boot (onFrame)
         std::atomic<uint8_t *> g_rdram{nullptr};
         std::vector<std::pair<uint32_t, std::string>> g_dumps; // dump: (game frame count, file), g_mutex
+        std::atomic<bool> g_quit{false};
+        std::vector<uint32_t> g_weaken; // weaken: game frame counts, g_mutex
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -300,6 +303,20 @@ namespace kamite::test_control
                 return commandStatus();
             if (command == "peek")
                 return commandPeek(in);
+            if (command == "weaken")
+            {
+                uint32_t frame = 0;
+                if (!(in >> frame))
+                    return "error: weaken <game frame>";
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_weaken.push_back(frame);
+                return "ok";
+            }
+            if (command == "quit")
+            {
+                g_quit.store(true);
+                return "ok";
+            }
             if (command == "dump") // dump <file> <game frame>: all of RAM once GameWork's frame count reaches it
             {
                 std::string path;
@@ -379,9 +396,11 @@ namespace kamite::test_control
         }).detach();
     }
 
-    void onFrame(uint8_t *rdram)
+    void onFrame(uint8_t *rdram, PS2Runtime *runtime)
     {
         g_rdram.store(rdram);
+        if (g_quit.exchange(false) && runtime)
+            runtime->requestStop();
         {
             // GameWork's frame count is in the state, so both netplay machines dump the same game frame.
             const uint32_t frame = ram32(rdram, game::GameWork::kAddress + game::GameWork::kFrameCount);
@@ -396,6 +415,32 @@ namespace kamite::test_control
                     }
                     KM_INFO(Game, "test control: RAM at game frame " << frame << " in " << it->second);
                     it = g_dumps.erase(it);
+                }
+                else
+                    ++it;
+            for (auto it = g_weaken.begin(); it != g_weaken.end();)
+                if (frame >= *it)
+                {
+                    // The enemy list netplay's digest walks: slot list at 0x5864F0 + 0x500, kinds 0x200..0x27F, hp +0x54A.
+                    int count = 0;
+                    uint32_t slot = ram32(rdram, 0x5864F0u + 0x500u) & kRamMask;
+                    for (int guard = 0; guard < 64 && slot >= 0x100000u; ++guard)
+                    {
+                        const uint32_t em = ram32(rdram, slot + 8u) & kRamMask;
+                        slot = ram32(rdram, slot + 4u) & kRamMask;
+                        if (em < 0x100000u || em + 0x600u > kRamMask)
+                            continue;
+                        uint16_t kind, hp;
+                        std::memcpy(&kind, rdram + em + 0x2FEu, 2);
+                        std::memcpy(&hp, rdram + em + 0x54Au, 2);
+                        if (kind < 0x200u || kind >= 0x280u || static_cast<int16_t>(hp) <= 1)
+                            continue;
+                        hp = 1u;
+                        std::memcpy(rdram + em + 0x54Au, &hp, 2);
+                        ++count;
+                    }
+                    KM_INFO(Game, "test control: " << count << " enemies to 1 hp at game frame " << frame);
+                    it = g_weaken.erase(it);
                 }
                 else
                     ++it;

@@ -11,6 +11,9 @@
 //   status                            frame, room, both players' positions, open screen, controls, netplay, notice
 //   peek <hex address> <bytes>        guest memory as hex (at most 4096 bytes)
 //   dump <file> <game frame>          all of RAM when GameWork's frame count reaches it (netplay: the same frame on both)
+//   quit                              ends the game as closing its window does
+//   weaken <game frame>               every enemy's hp to 1 at that game frame (netplay: the same frame on both), so
+//                                     random play gets through bosses to a stage's end
 //
 // Buttons: cross circle square triangle l1 r1 l2 r2 l3 r3 start select up down left right, joined with ','.
 // Pad 1 is this machine's player (in netplay: the local one); pad 2 is controller 2 (local co-op only).
@@ -19,12 +22,14 @@
 
 #include <cstdint>
 
+class PS2Runtime;
+
 namespace kamite::test_control
 {
     // test_mode::install: opens the port when KAMITE_TEST_PORT is set.
     void install();
     // test_mode::onFrame, once a game frame (game thread).
-    void onFrame(uint8_t *rdram);
+    void onFrame(uint8_t *rdram, PS2Runtime *runtime);
     // test_mode's pad tap (IOP thread), before netplay takes the local pad: the held pad replaces the controller's.
     void padTap(uint32_t port, ps2x::iop::PadInputState &state);
 }

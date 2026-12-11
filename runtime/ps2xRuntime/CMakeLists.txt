@@ -597,12 +597,14 @@ include(FetchContent)
 set(PS2X_SHARED_LIBS_SAVED ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
 set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)
+set(MINIZ_DEFLATE_APIS ON CACHE BOOL "" FORCE) # kamite's netplay compresses the state it sends
 FetchContent_Declare(ps2x_libchdr
     GIT_REPOSITORY https://github.com/rtissera/libchdr.git
     GIT_TAG 47d794151b2b64f6aba60304e6480f4f5a2bc24b) # 2026-10-11
 FetchContent_MakeAvailable(ps2x_libchdr)
 set(BUILD_SHARED_LIBS ${PS2X_SHARED_LIBS_SAVED})
 target_link_libraries(ps2_runtime PRIVATE chdr-static)
+target_include_directories(miniz INTERFACE "${ps2x_libchdr_SOURCE_DIR}/deps/miniz-3.1.2")
 if(TARGET SDL3::SDL3-shared)
     target_link_libraries(ps2_runtime PRIVATE SDL3::SDL3-shared)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_SDL3=1)

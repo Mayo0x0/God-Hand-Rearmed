@@ -1897,7 +1897,7 @@ namespace kamite::test_mode
 
     void onFrame(uint8_t *rdram, R5900Context *, PS2Runtime *runtime)
     {
-        test_control::onFrame(rdram); // KAMITE_TEST_PORT
+        test_control::onFrame(rdram, runtime); // KAMITE_TEST_PORT
         std::lock_guard<std::mutex> lock(g_mutex); // the tap on the IOP thread waits while a frame is handled
         if (g_run.phase == Run::Phase::Off)
             recorderFrame(rdram);

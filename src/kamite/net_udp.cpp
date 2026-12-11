@@ -48,7 +48,7 @@ namespace kamite::netplay::udp
         constexpr uint32_t kRelayMagic = 0x52524847u; // "GHRR", as in relay.cpp
         constexpr uint32_t kMagic = 0x44524847u;      // "GHRD": ours, inside the relay's packets or direct
         enum Op : uint8_t { R_REGISTER = 1, R_REGISTERED, R_TO_HOST, R_FROM_CLIENT, R_TO_CLIENT, R_FROM_HOST, R_ERROR, R_INTRO = 10, R_PEER };
-        enum Kind : uint8_t { kHello = 1, kData, kAck, kPunch, kPunchAck, kPing };
+        enum Kind : uint8_t { kHello = 1, kData, kAck, kPunch, kPunchAck, kPing, kBye };
 #pragma pack(push, 1)
         struct RelayHeader { uint32_t magic; uint8_t op; uint32_t room; uint32_t client; };
         struct Endpoint { uint32_t ip; uint16_t port; }; // network byte order
@@ -284,6 +284,14 @@ namespace kamite::netplay::udp
                 g_cv.notify_all();
                 break;
             }
+            case kBye: // the other machine's game closed: the link is gone now, not after 20 s of silence
+                if (g_up && !g_dead)
+                {
+                    KM_INFO(Game, "netplay: the other machine closed its game");
+                    g_dead = true;
+                    g_cv.notify_all();
+                }
+                break;
             default:
                 break;
             }
@@ -585,6 +593,18 @@ namespace kamite::netplay::udp
         }
         g_lastHeard = Clock::now();
         return true;
+    }
+
+    void bye()
+    {
+        // try_lock: endProcess also runs from the crash handler, maybe with g_m held by the thread that crashed.
+        std::unique_lock<std::mutex> lock(g_m, std::try_to_lock);
+        if (!lock.owns_lock())
+            return;
+        if (!g_up || g_dead || g_sock == kNoSock)
+            return;
+        for (int i = 0; i < 3; ++i) // UDP: three, in case one is lost
+            sendPeer(kBye);
     }
 
     bool roomTaken()

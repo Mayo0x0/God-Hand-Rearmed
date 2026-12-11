@@ -31,4 +31,6 @@ namespace kamite::netplay
     bool padRead(uint32_t port, uint32_t slot, uint8_t *status);
     // The test control port's status line (test_control.cpp): role, phase, lockstep frame, desync. Any thread (a racy read).
     [[nodiscard]] std::string statusText();
+    // The process ends (main's endProcess): through the relay, tells the other machine at once.
+    void shutdown();
 }
