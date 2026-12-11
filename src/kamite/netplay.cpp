@@ -16,6 +16,7 @@
 #include "kamite/net_udp.h"
 #include "kamite/log.h"
 #include "kamite/test_mode.h"
+#include "runtime/ps2_game_menu.h"
 #include "runtime/ps2_hotkeys.h"
 #include "runtime/ps2_save_state.h"
 #include "ps2_host_input.h"
@@ -107,6 +108,8 @@ namespace kamite::netplay
         std::mutex g_mutex; // everything the receive thread fills
         std::condition_variable g_cv;
         bool g_closed = false, g_ready = false;
+        bool g_lost = false; // the game has seen the session end (lose): the host may take a new player 2 (g_mutex)
+        bool g_linked = false; // host: a player 2 is or was connected (not a refused room code) (g_mutex)
         std::string g_state; // join: the host's kState payload
         std::map<uint32_t, Pad> g_remote;
         std::map<uint32_t, uint64_t> g_remoteHash;
@@ -312,6 +315,7 @@ namespace kamite::netplay
             part("rng", [](Digest &x) {
                 x.ram(0x3C3D08u, 4u);        // the twister's index
                 x.ram(0x754250u, 624u * 4u); // and its state
+                x.ram(0x747B10u, 4u);        // Rnd's (0x31CEF8: camera shakes, motion start phases)
             });
             // co-op's P1: GameWork's player (0x747A94) is P2 while P2 leads (his roulette), and P1 went unchecked
             const uint32_t p1 = coop::player1Object() ? coop::player1Object() : rd32(0x747A94u), p2 = coop::player2Object();
@@ -431,7 +435,68 @@ namespace kamite::netplay
         {
             g_phase = Phase::Over;
             g_inject = false;
-            KM_WARN(Game, "netplay: " << why << " at frame " << g_frame << "; this machine plays on alone");
+            KM_WARN(Game, "netplay: " << why << " at frame " << g_frame << "; this machine plays on alone"
+                                      << (g_role == 1 ? " until player 2 joins again" : ""));
+            if (g_role == 1)
+                ps2x::menu::notify("Player 2 left. Waiting for player 2 to join again", 6.0f);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_lost = true;
+            g_cv.notify_all();
+        }
+
+        // The host's connection thread. After a session ends (player 2's game closed, the link died) it takes the next
+        // player 2: the TCP listener stays open, the relay link is opened again on the same socket (same room code).
+        // The game goes on alone meanwhile; once the new player 2's game is up (his kReady) onFrame's Over sends the
+        // state as at the start.
+        void hostLoop(const std::string relay, uint32_t room, Sock listener)
+        {
+            for (bool first = true;; first = false)
+            {
+                if (!first)
+                {
+                    std::unique_lock<std::mutex> lock(g_mutex);
+                    g_cv.wait(lock, [] { return g_lost; }); // not while the game still waits on the old session
+                }
+                if (g_udp)
+                {
+                    if (!udp::open(true, relay, room, 0))
+                    {
+                        if (udp::roomTaken())
+                        {
+                            KM_ERROR(Game, "netplay: room code " << room << " is taken on the relay by another host; pick another");
+                            ps2x::menu::notify("Netplay: room code " + std::to_string(room) +
+                                                   " is taken by another host. Restart with another code", 30.0f);
+                        }
+                        std::lock_guard<std::mutex> lock(g_mutex);
+                        g_closed = true;
+                        g_cv.notify_all();
+                        return;
+                    }
+                }
+                else
+                {
+                    const Sock s = ::accept(listener, nullptr, nullptr);
+                    if (s == kNoSock)
+                        return;
+                    noDelay(s);
+                    std::lock_guard<std::mutex> send(g_sendMutex);
+                    if (g_sock != kNoSock)
+                        closeSock(g_sock);
+                    g_sock = s;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    g_closed = g_ready = g_lost = false;
+                    g_linked = true;
+                    g_state.clear();
+                    g_remote.clear();
+                    g_remoteHash.clear();
+                }
+                const std::string text = settingsText();
+                sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
+                KM_INFO(Game, "netplay: player 2 connected" << (first ? "" : " again"));
+                receiveLoop();
+            }
         }
 
         void step()
@@ -592,21 +657,7 @@ namespace kamite::netplay
             return;
         }
         if (g_udp && g_role == 1)
-        {
-            std::thread([relay, room] {
-                if (!udp::open(true, relay, room, 0))
-                {
-                    std::lock_guard<std::mutex> lock(g_mutex);
-                    g_closed = true;
-                    g_cv.notify_all();
-                    return;
-                }
-                const std::string text = settingsText();
-                sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
-                KM_INFO(Game, "netplay: player 2 connected");
-                receiveLoop();
-            }).detach();
-        }
+            std::thread(hostLoop, relay, room, kNoSock).detach();
         else if (g_role == 1)
         {
             const Sock listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -623,18 +674,7 @@ namespace kamite::netplay
                 return;
             }
             KM_INFO(Game, "netplay: host, waiting for player 2 on port " << port);
-            std::thread([listener] {
-                const Sock s = ::accept(listener, nullptr, nullptr);
-                closeSock(listener);
-                if (s == kNoSock)
-                    return;
-                noDelay(s);
-                g_sock = s;
-                const std::string text = settingsText();
-                sendMsg(kSettings, text.data(), static_cast<uint32_t>(text.size()));
-                KM_INFO(Game, "netplay: player 2 connected");
-                receiveLoop();
-            }).detach();
+            std::thread(hostLoop, std::string(), 0u, listener).detach();
         }
         else if (g_udp)
         {
@@ -741,10 +781,19 @@ namespace kamite::netplay
                 return;
             }
             {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                if (!g_ready)
+                bool left;
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    left = !g_ready && g_closed && g_linked; // player 2 left before his game was up
+                    if (!g_ready && !left)
+                        return;
+                    g_ready = false;
+                }
+                if (left)
+                {
+                    lose("player 2 left before the start");
                     return;
-                g_ready = false;
+                }
             }
             g_saves = ps2x::savestate::saveCount();
             ps2x::savestate::requestSave(g_dir / "host.state");
@@ -815,6 +864,20 @@ namespace kamite::netplay
                 }
             }
             step();
+            return;
+        case Phase::Over:
+            if (g_role != 1)
+                return;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (!g_ready) // a new player 2's game is up (hostLoop took him)
+                    return;
+            }
+            g_base = (g_frame / kHashEvery + 10u) * kHashEvery;
+            note("--- player 2 joined again at frame " + std::to_string(g_frame) + ": the state goes to him");
+            KM_INFO(Game, "netplay: player 2 joined again, saving the state");
+            ps2x::menu::notify("Player 2 joined again", 4.0f);
+            g_phase = Phase::Waiting; // saves and sends, as at the start
             return;
         default:
             return;

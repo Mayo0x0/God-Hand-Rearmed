@@ -449,8 +449,9 @@ namespace kamite::coop
         }
         bool ownView()
         {
-            static const bool test = [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return v && std::string(v) == "p2"; }();
-            return netplay::localPlayer() == 2 || test;
+            // KAMITE_COOP_TEST_VIEW=p2: the view without netplay; =shared: none online either (the join draws P1's view).
+            static const std::string test = [] { const char *v = std::getenv("KAMITE_COOP_TEST_VIEW"); return std::string(v ? v : ""); }();
+            return (netplay::localPlayer() == 2 && test != "shared") || test == "p2";
         }
 
         // Online the roulette wheel (a cockpit widget, one for both) shows only on the machine of the player who opened
@@ -470,6 +471,10 @@ namespace kamite::coop
             wr32(kWheelTrans, kEmptyFn);
             g_wheelHidden = true;
         }
+
+        constexpr uint32_t kRndState = 0x747B10u;                                  // Rnd (0x31CEF8): GameWork +0x670
+        constexpr uint32_t kTwisterIndex = 0x3C3D08u, kTwisterState = 0x754250u; // irand / fRand0_1's twister
+        constexpr uint32_t kTwisterBytes = 624u * 4u;
 
         void drawBegin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -519,9 +524,19 @@ namespace kamite::coop
             std::memcpy(g_ram + (a & PS2_RAM_MASK), g_ram + (b & PS2_RAM_MASK), 12);
             const uint32_t player = rd32(kPlayerObj);
             wr32(kPlayerObj, g_p2);
+            // The random generators as they were: cPlCamera_update draws from Rnd (0x31CEF8, state GameWork +0x670), so
+            // the extra update moved it on this machine only, and Motion_seq_ctr then gave a new enemy another start
+            // phase (the r600 desync, 2026-12-11). The twister too, in case a camera mode rolls it.
+            const uint32_t rnd = rd32(kRndState);
+            static std::vector<uint8_t> twister;
+            twister.assign(g_ram + kTwisterState, g_ram + kTwisterState + kTwisterBytes);
+            const uint32_t twisterIndex = rd32(kTwisterIndex);
             g_viewPass = true;
             callGuest(g_ram, ctx, runtime, kCamUpdate, {g_camManager});
             g_viewPass = false;
+            wr32(kRndState, rnd);
+            std::memcpy(g_ram + kTwisterState, twister.data(), kTwisterBytes);
+            wr32(kTwisterIndex, twisterIndex);
             wr32(kPlayerObj, player);
             std::memcpy(g_ram + (a & PS2_RAM_MASK), p1Pos, 16);
             std::memcpy(g_ram + (p1 & PS2_RAM_MASK), keep1.data(), kGeneKeep);

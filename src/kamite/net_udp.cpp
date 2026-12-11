@@ -92,6 +92,28 @@ namespace kamite::netplay::udp
         std::string g_in;
         size_t g_inAt = 0;
         bool g_ackDue = false;
+        bool g_ioRunning = false; // ioLoop (detached); a second open waits until it has stopped (g_m)
+        bool g_taken = false;
+
+        // A new link on the same socket (open again after one died): the host keeps its address at the relay, and with
+        // it its room code (a new socket's register is refused while the old address was heard in the last 10 s).
+        void resetLink()
+        {
+            g_up = g_dead = g_registered = g_direct = g_ackDue = false;
+            g_token = 0;
+            g_cands = 0;
+            g_client = 0;
+            g_punchUntil = g_lastDirect = g_lastHeard = g_lastSentDirect = g_lastPunch = g_lastKeep = g_lastRegister =
+                g_lastIntro = g_lastHello = g_lastLoss = Clock::time_point{};
+            g_out.clear();
+            g_nextSeq = 0;
+            g_cwnd = 32.0;
+            g_srtt = 0.1;
+            g_expect = 0;
+            g_early.clear();
+            g_in.clear();
+            g_inAt = 0;
+        }
 
         bool same(const sockaddr_in &x, const sockaddr_in &y)
         {
@@ -293,6 +315,7 @@ namespace kamite::netplay::udp
                     last = why;
                     if (g_host && !g_up && why.find("in use") != std::string::npos)
                     {
+                        g_taken = true;
                         g_dead = true;
                         g_cv.notify_all();
                     }
@@ -450,7 +473,11 @@ namespace kamite::netplay::udp
                 }
                 tick();
                 if (g_dead)
+                {
+                    g_ioRunning = false;
+                    g_cv.notify_all();
                     return;
+                }
             }
         }
 
@@ -473,7 +500,43 @@ namespace kamite::netplay::udp
         }
     }
 
+    bool openSocket(bool host, const std::string &relay, uint32_t room); // the first open: socket, LAN address
+
     bool open(bool host, const std::string &relay, uint32_t room, int timeoutSeconds)
+    {
+        if (g_sock != kNoSock) // again (the host after player 2 left): the same socket, a fresh link
+        {
+            std::unique_lock<std::mutex> lock(g_m);
+            g_dead = true;
+            g_cv.notify_all();
+            g_cv.wait(lock, [] { return !g_ioRunning; });
+            resetLink();
+            g_host = host;
+            g_room = room;
+            g_lastHeard = Clock::now();
+        }
+        else if (!openSocket(host, relay, room))
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(g_m);
+            g_ioRunning = true;
+        }
+        std::thread(ioLoop).detach();
+        KM_INFO(Game, "netplay: " << (host ? "host on" : "joining") << " the relay " << relay << ", room " << room);
+        std::unique_lock<std::mutex> lock(g_m);
+        const auto until = Clock::now() + std::chrono::seconds(timeoutSeconds);
+        while (!g_up && !g_dead)
+            if (host || timeoutSeconds <= 0)
+                g_cv.wait(lock);
+            else if (g_cv.wait_until(lock, until) == std::cv_status::timeout)
+                break;
+        if (!g_up)
+            g_dead = true;
+        flush();
+        return g_up;
+    }
+
+    bool openSocket(bool host, const std::string &relay, uint32_t room)
     {
         if (!resolve(relay, g_relay))
         {
@@ -521,19 +584,13 @@ namespace kamite::netplay::udp
 #endif
         }
         g_lastHeard = Clock::now();
-        std::thread(ioLoop).detach();
-        KM_INFO(Game, "netplay: " << (host ? "host on" : "joining") << " the relay " << relay << ", room " << room);
-        std::unique_lock<std::mutex> lock(g_m);
-        const auto until = Clock::now() + std::chrono::seconds(timeoutSeconds);
-        while (!g_up && !g_dead)
-            if (host || timeoutSeconds <= 0)
-                g_cv.wait(lock);
-            else if (g_cv.wait_until(lock, until) == std::cv_status::timeout)
-                break;
-        if (!g_up)
-            g_dead = true;
-        flush();
-        return g_up;
+        return true;
+    }
+
+    bool roomTaken()
+    {
+        std::lock_guard<std::mutex> lock(g_m);
+        return g_taken;
     }
 
     bool write(const void *data, size_t size)

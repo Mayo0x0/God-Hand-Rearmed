@@ -14,6 +14,8 @@ namespace kamite::netplay::udp
     // relay: "name[:port]" (UDP port 7779 by default). The host registers `room` and waits for player 2 (blocking);
     // player 2 waits up to timeoutSeconds for the host. False (and a log line) when it fails.
     bool open(bool host, const std::string &relay, uint32_t room, int timeoutSeconds);
+    // The host's open failed because the relay gives the room code to another host ("Room code in use.").
+    bool roomTaken();
     // Blocking; false once the link is gone (nothing heard for 20 s).
     bool write(const void *data, size_t size);
     bool read(void *data, size_t size);

@@ -5,6 +5,7 @@
 #include "kamite/log.h"
 #include "kamite/netplay.h"
 #include "runtime/gs/gs_snapshot.h"
+#include "runtime/ps2_game_menu.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace kamite::test_control
 {
@@ -61,6 +63,7 @@ namespace kamite::test_control
         Held g_pad[2];
         uint32_t g_frames = 0;              // game frames since boot (onFrame)
         std::atomic<uint8_t *> g_rdram{nullptr};
+        std::vector<std::pair<uint32_t, std::string>> g_dumps; // dump: (game frame count, file), g_mutex
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -231,6 +234,14 @@ namespace kamite::test_control
                     << " controls=" << ((ram32(rdram, GW::kAddress + GW::kFlags5D8) & game::Stp::kKey) ? 0 : 1);
             }
             out << ' ' << netplay::statusText();
+            // The on-screen notice (ps2x::menu::notify) while it shows; GHR draws it over the picture, not in the GS image.
+            std::string notice;
+            float alpha = 0.0f;
+            if (ps2x::menu::notice(notice, alpha))
+            {
+                std::replace(notice.begin(), notice.end(), ' ', '_');
+                out << " notice=" << notice;
+            }
             return out.str();
         }
 
@@ -289,6 +300,17 @@ namespace kamite::test_control
                 return commandStatus();
             if (command == "peek")
                 return commandPeek(in);
+            if (command == "dump") // dump <file> <game frame>: all of RAM once GameWork's frame count reaches it
+            {
+                std::string path;
+                uint32_t frame = 0;
+                in >> path >> frame;
+                if (path.empty())
+                    return "error: dump <file> <game frame>";
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_dumps.emplace_back(frame, path);
+                return "ok";
+            }
             return "error: unknown command " + command;
         }
 
@@ -360,6 +382,24 @@ namespace kamite::test_control
     void onFrame(uint8_t *rdram)
     {
         g_rdram.store(rdram);
+        {
+            // GameWork's frame count is in the state, so both netplay machines dump the same game frame.
+            const uint32_t frame = ram32(rdram, game::GameWork::kAddress + game::GameWork::kFrameCount);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            for (auto it = g_dumps.begin(); it != g_dumps.end();)
+                if (frame >= it->first)
+                {
+                    if (FILE *f = std::fopen(it->second.c_str(), "wb"))
+                    {
+                        std::fwrite(rdram, 1, kRamMask + 1u, f);
+                        std::fclose(f);
+                    }
+                    KM_INFO(Game, "test control: RAM at game frame " << frame << " in " << it->second);
+                    it = g_dumps.erase(it);
+                }
+                else
+                    ++it;
+        }
         const uint32_t p1 = coop::player1Object(); // 0 before co-op has seen a player
         g_p1Object.store(p1 ? p1 : ram32(rdram, game::GameWork::kAddress + game::GameWork::kPlayerObj));
         std::lock_guard<std::mutex> lock(g_mutex);
