@@ -595,6 +595,10 @@ namespace kamite::coop
         uint8_t g_p2Heat[kHeatSize] = {};
         uint8_t g_p2Data[kDataEnd] = {}; // the fields of whichever player is not in the record
         bool g_p2DataReady = false;
+        // Online both machines take player 2's data from the host's coop_p2.dat as it was in the state the host sent
+        // (kamite.coop), not from their own file: the join's PC has other values or none, and the host's may change.
+        std::vector<uint8_t> g_hostP2File;
+        bool g_hostP2FileSet = false;
         int g_live = 1;                  // whose fields are in the record now
 
         void swapFields(uint32_t data)
@@ -658,9 +662,14 @@ namespace kamite::coop
             if (g_p2DataReady || !coreData())
                 return;
             const uint32_t data = coreData();
-            std::ifstream in(p2DataPath(), std::ios::binary);
+            std::stringstream in;
+            const bool fromState = g_hostP2FileSet && netplay::localPlayer() != 0;
+            if (fromState)
+                in.write(reinterpret_cast<const char *>(g_hostP2File.data()), static_cast<std::streamsize>(g_hostP2File.size()));
+            else
+                in << std::ifstream(p2DataPath(), std::ios::binary).rdbuf();
             uint8_t file[kDataEnd + 4];
-            if (in && in.read(reinterpret_cast<char *>(file), kDataEnd) && in.gcount() == kDataEnd)
+            if (in.read(reinterpret_cast<char *>(file), kDataEnd) && in.gcount() == kDataEnd)
             {
                 std::memcpy(g_p2Data, file, kDataEnd);
                 // Gold: P1's save may be another one than when the file was written (a new game, an older save):
@@ -671,7 +680,7 @@ namespace kamite::coop
                 const int32_t gold = std::clamp<int32_t>(p1Now + (known ? p2Then - p1Then : 0), 0, 999999);
                 std::memcpy(g_p2Data + 0x20u, &gold, 4);
                 std::memcpy(g_p2Data + 0x84u, g_p2Data + 0x80u, 4); // a new session starts with full vital (the file keeps the last)
-                KM_INFO(Game, "coop: player 2's data from " << p2DataPath().string());
+                KM_INFO(Game, "coop: player 2's data from " << (fromState ? std::string("the host's state") : p2DataPath().string()));
             }
             else
             {
@@ -1614,9 +1623,9 @@ namespace kamite::coop
         template <class Ar>
         void coopState(Ar &ar)
         {
-            uint32_t version = 2u;
+            uint32_t version = 3u;
             ar.raw(&version, 4);
-            if (version != 1u && version != 2u)
+            if (version < 1u || version > 3u)
                 throw ps2x::state::Error("kamite.coop: unknown version");
             const auto pod = [&ar](auto &v) { ar.raw(&v, sizeof(v)); };
             pod(g_wantP2), pod(g_p2Rec), pod(g_p2), pod(g_p2BarOf), pod(g_p2Bar), pod(g_leads), pod(g_leadP1);
@@ -1626,6 +1635,18 @@ namespace kamite::coop
             pod(g_p1Moving), pod(g_liveBefore);
             if (version >= 2u)
                 pod(g_p2Heat), pod(g_unitOwners);
+            if (version >= 3u)
+            {
+                std::vector<uint8_t> file;
+                if constexpr (!Ar::kLoading)
+                    if (!g_p2DataReady) // P2's data not made yet: the file it will come from
+                    {
+                        std::ifstream in(p2DataPath(), std::ios::binary);
+                        file.assign(std::istreambuf_iterator<char>(in), {});
+                    }
+                ps2x::state::fields(ar, file);
+                g_hostP2File = std::move(file), g_hostP2FileSet = true;
+            }
             std::vector<uint32_t> targets;
             for (const auto &e : g_target)
                 targets.insert(targets.end(), {e.first, e.second});
