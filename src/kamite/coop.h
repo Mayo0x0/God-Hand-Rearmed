@@ -15,6 +15,7 @@ namespace kamite::coop
     uint32_t player2Object();
     // Test (test control's down): this enemy counts as down (+0x3AC bit 4) when each player's move asks; 0: none.
     void testHoldDown(uint32_t enemy);
+    void testCloseUp(int player, uint32_t frames); // test: the game's close-up camera on that player for the frames
     // Player 1's Gene, also while player 2 leads (his roulette: GameWork's player is P2 then). Game thread.
     uint32_t player1Object();
     // Extra camera pitch (radians, more = from higher) for the overview mode. Game thread.

@@ -562,8 +562,14 @@ namespace kamite::netplay
             }
         }
 
+        std::chrono::steady_clock::time_point g_stepDone; // when the last frame's input was all here
         void step()
         {
+            // This machine's own frame, from the last frame's input to this one's (a hitch here makes the other wait).
+            const auto start = std::chrono::steady_clock::now();
+            if (g_stepDone.time_since_epoch().count())
+                if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(start - g_stepDone).count(); ms >= 80)
+                    KM_INFO(Game, "netplay: frame " << g_frame << " took " << ms << " ms on this machine");
             Pad local;
             {
                 std::lock_guard<std::mutex> lock(g_padMutex);
@@ -597,6 +603,11 @@ namespace kamite::netplay
                     return;
                 }
                 theirs = g_remote[g_frame];
+                // A frame held up by the other machine (its room load, a hitch): logged from 50 ms, to tell the FPS dips
+                // after room changes apart from this machine's own.
+                if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waited).count(); ms >= 50)
+                    KM_INFO(Game, "netplay: frame " << g_frame << " waited " << ms << " ms for player " << (g_role == 1 ? 2 : 1));
+                g_stepDone = std::chrono::steady_clock::now();
                 g_remote.erase(g_remote.begin(), g_remote.find(g_frame));
             }
             const Pad mine = g_mine[g_frame];

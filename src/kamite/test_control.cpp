@@ -70,6 +70,8 @@ namespace kamite::test_control
         std::vector<uint32_t> g_weaken; // weaken: game frame counts, g_mutex
         std::vector<std::pair<uint32_t, int>> g_down; // down: (game frame count, way: 0..3 quarter turns from ahead), g_mutex
         uint32_t g_downEnemy = 0, g_downUntil = 0; // the enemy held down, until that game frame count
+        struct CloseUp { uint32_t frame; int player; uint32_t frames; };
+        std::vector<CloseUp> g_closeUps; // closeup, g_mutex
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -335,6 +337,17 @@ namespace kamite::test_control
                 g_down.emplace_back(frame, way);
                 return "ok";
             }
+            if (command == "closeup")
+            {
+                uint32_t frame = 0, frames = 180;
+                int player = 0;
+                if (!(in >> frame >> player) || (player != 1 && player != 2))
+                    return "error: closeup <game frame> <1|2> [frames]";
+                in >> frames;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_closeUps.push_back({frame, player, frames});
+                return "ok";
+            }
             if (command == "quit")
             {
                 g_quit.store(true);
@@ -504,6 +517,15 @@ namespace kamite::test_control
             if (g_downEnemy && frame >= g_downUntil)
                 g_downEnemy = 0;
             coop::testHoldDown(g_downEnemy);
+            for (auto it = g_closeUps.begin(); it != g_closeUps.end();)
+                if (frame >= it->frame)
+                {
+                    coop::testCloseUp(it->player, it->frames);
+                    KM_INFO(Game, "test control: close-up on player " << it->player << " at game frame " << frame << " for " << it->frames << " frames");
+                    it = g_closeUps.erase(it);
+                }
+                else
+                    ++it;
             for (auto it = g_weaken.begin(); it != g_weaken.end();)
                 if (frame >= (*it & 0x7FFFFFFFu))
                 {

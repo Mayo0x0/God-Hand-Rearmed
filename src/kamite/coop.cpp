@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -477,6 +478,23 @@ namespace kamite::coop
         constexpr uint32_t kTwisterIndex = 0x3C3D08u, kTwisterState = 0x754250u; // irand / fRand0_1's twister
         constexpr uint32_t kTwisterBytes = 624u * 4u;
 
+        // A close-up is the parts camera (flags 0x40, at manager +0x920; cCamManager_setPartsCamera, then
+        // cPartsCamera_SetParts stores what it shows at +0x360): a Gene's own (func_00124EC0, a special) or an enemy's
+        // (func_0025FA18 and others: a grab, the player held and mashing the stick to get free). It is about that Gene, or
+        // about the Gene nearest that enemy.
+        constexpr uint32_t kPartsCam = 0x463970u, kCurCam = 0x5CAFF0u, kPlayerCam = 0x463050u;
+        uint32_t closeUpGene()
+        {
+            const uint32_t p1 = player1(), shown = rd32(kPartsCam + 0x360u);
+            if (rd32(kCamFlags) != 0x40u || !shown || !isGene(p1) || !g_p2 || !isGene(g_p2))
+                return 0;
+            if (shown == p1 || shown == g_p2)
+                return shown;
+            return dist2(shown, p1) <= dist2(shown, g_p2) ? p1 : g_p2;
+        }
+        std::chrono::steady_clock::time_point g_drawStart; // drawBegin, for drawEnd's timing
+        uint32_t g_curCamKept = 0; // the game's current-camera pointer, while a kept view's pass points it at the player camera
+
         void drawBegin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
         {
             const bool view = ownView();
@@ -484,6 +502,7 @@ namespace kamite::coop
                 return;
             camSave(g_gameCam);
             g_drawSwap = true;
+            g_drawStart = std::chrono::steady_clock::now();
             static uint32_t lastFlags = ~0u, lastCam = ~0u;
             if (rd32(kCamFlags) != lastFlags || rd32(0x5CAFF0u) != lastCam)
             {
@@ -501,16 +520,40 @@ namespace kamite::coop
             std::memcpy(look, g_ram + kCamLook, 12);
             const float jx = look[0] - lastLook[0], jy = look[1] - lastLook[1], jz = look[2] - lastLook[2];
             std::memcpy(lastLook, look, 12);
-            // Only the plain player camera (flags 0x1): a close-up (a stomp, a grab, a throw) is the game's own camera, which
-            // turned blue on P2's machine when its update ran for P2.
-            if (!view || !g_camManager || rd32(kCamFlags) != 1u || !g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped ||
-                g_retargeted || jx * jx + jy * jy + jz * jz > 4.0f * 4.0f)
+            // A close-up on the other player (he is held, he throws): this machine keeps its own player camera, from the
+            // last frame it had one, with the manager's flags and current camera as they were then (the player camera).
+            const uint32_t mine = view ? g_p2 : p1, closeUp = closeUpGene();
+            const bool keep = closeUp && closeUp != mine && g_viewValid && g_camManager && !g_swapped && !g_retargeted;
+            static bool lastKeep = false;
+            if (keep != lastKeep)
+                KM_INFO(Game, "coop: " << (keep ? "own view kept during a close-up on player " : "close-up view ends")
+                                       << (keep ? (closeUp == g_p2 ? "2" : "1") : ""));
+            lastKeep = keep;
+            if (!view) // P1's machine: the game's camera is his own; kept through a close-up on P2
+            {
+                if (!keep)
+                {
+                    g_viewValid = rd32(kCamFlags) == 1u && jx * jx + jy * jy + jz * jz <= 4.0f * 4.0f;
+                    if (g_viewValid)
+                        std::memcpy(g_viewCam, g_gameCam, kCamBytes);
+                    return;
+                }
+            }
+            // Only the plain player camera (flags 0x1) or a kept view: otherwise a close-up (a stomp, a grab, a throw) is
+            // the game's own camera, which turned blue on P2's machine when its update ran for P2.
+            else if (!keep && (!g_camManager || rd32(kCamFlags) != 1u || !g_p2 || !isGene(g_p2) || !isGene(p1) || g_swapped ||
+                               g_retargeted || jx * jx + jy * jy + jz * jz > 4.0f * 4.0f))
             {
                 g_viewValid = false;
                 return;
             }
             if (g_viewValid)
                 camLoad(g_viewCam);
+            if (keep)
+            {
+                g_curCamKept = rd32(kCurCam);
+                wr32(kCurCam, kPlayerCam);
+            }
             // P2's position in P1's for the update, as the shared camera's midpoint (cameraBegin); swapping the player
             // pointer (kPlayerObj) did not move it.
             // P2 is also "the player" (his facing +0x15F0 and state: the camera stays behind him, as P1's in single
@@ -522,9 +565,10 @@ namespace kamite::coop
             keep2.assign(g_ram + (g_p2 & PS2_RAM_MASK), g_ram + (g_p2 & PS2_RAM_MASK) + kGeneKeep);
             uint8_t p1Pos[16];
             std::memcpy(p1Pos, g_ram + (a & PS2_RAM_MASK), 16);
-            std::memcpy(g_ram + (a & PS2_RAM_MASK), g_ram + (b & PS2_RAM_MASK), 12);
+            if (view)
+                std::memcpy(g_ram + (a & PS2_RAM_MASK), g_ram + (b & PS2_RAM_MASK), 12);
             const uint32_t player = rd32(kPlayerObj);
-            wr32(kPlayerObj, g_p2);
+            wr32(kPlayerObj, mine);
             // The random generators as they were: cPlCamera_update draws from Rnd (0x31CEF8, state GameWork +0x670), so
             // the extra update moved it on this machine only, and Motion_seq_ctr then gave a new enemy another start
             // phase (the r600 desync, 2026-12-11). The twister too, in case a camera mode rolls it.
@@ -533,7 +577,10 @@ namespace kamite::coop
             twister.assign(g_ram + kTwisterState, g_ram + kTwisterState + kTwisterBytes);
             const uint32_t twisterIndex = rd32(kTwisterIndex);
             g_viewPass = true;
+            const auto passStart = std::chrono::steady_clock::now();
             callGuest(g_ram, ctx, runtime, kCamUpdate, {g_camManager});
+            if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - passStart).count(); ms >= 20)
+                KM_INFO(Game, "coop: own view's camera update took " << ms << " ms");
             g_viewPass = false;
             wr32(kRndState, rnd);
             std::memcpy(g_ram + kTwisterState, twister.data(), kTwisterBytes);
@@ -567,7 +614,15 @@ namespace kamite::coop
             }
             if (!g_drawSwap)
                 return;
+            // Online: a slow drawing here (Trans) holds the other machine up too (it waits for this one's input).
+            if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_drawStart).count(); ms >= 50)
+                KM_INFO(Game, "coop: drawing took " << ms << " ms");
             camLoad(g_gameCam);
+            if (g_curCamKept)
+            {
+                wr32(kCurCam, g_curCamKept);
+                g_curCamKept = 0;
+            }
             g_drawSwap = false;
         }
 
@@ -597,6 +652,8 @@ namespace kamite::coop
         uint8_t g_p2Data[kDataEnd] = {}; // the fields of whichever player is not in the record
         bool g_p2DataReady = false;
         uint32_t g_testDown = 0; // testHoldDown
+        int g_testCloseUp = 0;            // testCloseUp: the player still to get it (run in the next Gene move)
+        uint32_t g_testCloseUpFrames = 0; // then the frames left until the player camera is back
         // Online both machines take player 2's data from the host's coop_p2.dat as it was in the state the host sent
         // (kamite.coop), not from their own file: the join's PC has other values or none, and the host's may change.
         std::vector<uint8_t> g_hostP2File;
@@ -818,8 +875,13 @@ namespace kamite::coop
         int g_actionLive = 1;
         uint32_t g_actionPlayer = 0;
 
+        uint8_t g_unitsVisited = 0; // units func_001F7360's loop reached this frame (bit per unit)
+        int g_lastUnit = -1;        // the last of them: the one it fired when it ends at func_001F75D0
+
         void actionBegin(uint8_t *, R5900Context *, PS2Runtime *)
         {
+            g_unitsVisited = 0;
+            g_lastUnit = -1;
             if (g_actionSwapped || g_swapped || g_retargeted || g_rouletteSwapped || !g_p2 || !isGene(g_p2))
                 return;
             const uint8_t *g = g_ram + (g_p2 & PS2_RAM_MASK);
@@ -881,6 +943,12 @@ namespace kamite::coop
         void actionUnit(uint8_t *, R5900Context *ctx, PS2Runtime *) // 0x1F73F8: $s0 = the unit, $s2 = the manager
         {
             unitRestore();
+            if (GPR_U32(ctx, 18) == kActionMgr)
+                if (const int v = unitIndex(GPR_U32(ctx, 16)); v >= 0)
+                {
+                    g_unitsVisited |= uint8_t(1u << v);
+                    g_lastUnit = v;
+                }
             if (g_actionSwapped || GPR_U32(ctx, 18) != kActionMgr || !g_p2 || !isGene(g_p2) || hp(g_p2) <= 0 || screenOpen())
                 return;
             const uint32_t unit = GPR_U32(ctx, 16);
@@ -923,39 +991,60 @@ namespace kamite::coop
         void afterUnits(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             unitRestore();
-            // Stomping together: each player's chooser offers the stomp in a unit of its own, but the loop handles one
-            // unit per button (func_1F7050), the first offered: with both beside a downed enemy P1's, and P2's press went
-            // nowhere. A stomp unit of one player only, whose player pressed its button and is not stomping yet, starts
-            // his stomp here (the callback 0x2DBCA0 with him as "the player"; a unit the loop ran left him in 0x11).
-            if (g_p2 && isGene(g_p2) && !screenOpen() && !g_actionSwapped) // not during P2's roulette pick (actionBegin)
-                for (int i = 0; i < 8; ++i)
-                {
-                    const uint32_t unit = kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(i);
-                    const uint8_t owner = g_unitOwners[i];
-                    if ((owner != 1u && owner != 2u) || rd32(unit + 0x0Cu) != 1u || rd32(unit + 0x10u) != kStompCallback)
-                        continue;
-                    const uint32_t who = owner == 2u ? g_p2 : player1();
-                    uint64_t command;
-                    std::memcpy(&command, owner == 2u ? g_p2Rec + (0x1A0u - kPadRec) : g_ram + kCommandWord, 8);
-                    const uint8_t *g = g_ram + (who & PS2_RAM_MASK);
-                    if (!isGene(who) || hp(who) <= 0 || !buttonIn(command, rd32(unit + 0x20u)) || (g[0x2F4] == 0 && g[0x2F5] == 0x11))
-                        continue;
-                    const uint32_t player = rd32(kPlayerObj);
-                    const int live = owner == 2u ? setLive(2) : g_live;
-                    wr32(kPlayerObj, who);
-                    callGuest(rdram, ctx, runtime, kStompCallback, {rd32(unit + 0x14u)});
-                    wr32(kPlayerObj, player);
-                    setLive(live);
-                    KM_INFO(Game, "coop: player " << int(owner) << " stomps 0x" << std::hex << rd32(unit + 0x14u) << " beside the other's stomp unit");
-                }
             // A unit no longer up forgets who it was offered to (func_001F75D0, which cleared them all, runs only now and then).
             for (int i = 0; i < 8; ++i)
                 if (rd32(kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(i) + 0x0Cu) != 1u)
                     g_unitOwners[i] = 0;
         }
 
+        // One unit per frame: func_001F7360's loop ends at the first unit that is up and valid (func_1F7050), pressed or
+        // not, at func_001F75D0, which resets the units. With both players offered something (both beside a downed
+        // enemy, a grab, a box...) the other player's unit was never looked at and his press went nowhere. Such a unit
+        // of the other player alone, whose button he pressed, runs here before that reset, with him as "the player"
+        // (his pad and data for P2), as the loop runs a mode 0 unit. Not a stomp he is already in (phase 0x11).
+        constexpr uint32_t kUnitValid = 0x1F7050u;
+        void sameFrameUnits(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const int fired = g_lastUnit;
+            if (fired < 0 || !g_p2 || !isGene(g_p2) || screenOpen() || g_actionSwapped)
+                return;
+            const uint8_t firedOwner = g_unitOwners[fired];
+            for (int i = 0; i < 8; ++i)
+            {
+                const uint32_t unit = kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(i);
+                const uint8_t owner = g_unitOwners[i];
+                if ((g_unitsVisited >> i & 1u) || (owner != 1u && owner != 2u) || (firedOwner & owner) || rd32(unit + 0x0Cu) != 1u ||
+                    rd32(unit + 0x1Cu) == 0x31u || rd32(unit + 0x24u) != 0u || rd32(unit + 0x10u) == 0u)
+                    continue;
+                const uint32_t who = owner == 2u ? g_p2 : player1();
+                uint64_t command;
+                std::memcpy(&command, owner == 2u ? g_p2Rec + (0x1A0u - kPadRec) : g_ram + kCommandWord, 8);
+                const uint8_t *g = g_ram + (who & PS2_RAM_MASK);
+                if (!isGene(who) || hp(who) <= 0 || !buttonIn(command, rd32(unit + 0x20u)) ||
+                    (rd32(unit + 0x10u) == kStompCallback && g[0x2F4] == 0 && g[0x2F5] == 0x11))
+                    continue;
+                const uint32_t player = rd32(kPlayerObj);
+                const int live = owner == 2u ? setLive(2) : g_live;
+                if (owner == 2u)
+                    swapPads();
+                wr32(kPlayerObj, who);
+                if (callGuest(rdram, ctx, runtime, kUnitValid, {unit}) != 0u)
+                {
+                    callGuest(rdram, ctx, runtime, rd32(unit + 0x10u), {rd32(unit + 0x14u)});
+                    KM_INFO(Game, "coop: player " << int(owner) << "'s action (kind " << rd32(unit + 0x1Cu) << ", callback 0x" << std::hex
+                                                  << rd32(unit + 0x10u) << ") runs beside the other's unit");
+                }
+                wr32(kPlayerObj, player);
+                if (owner == 2u)
+                    swapPads();
+                setLive(live);
+            }
+        }
+
         void actionDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // func_001F75D0's entry: after the unit loop
         {
+            unitRestore();
+            sameFrameUnits(rdram, ctx, runtime);
             afterUnits(rdram, ctx, runtime);
             std::memset(g_unitOwners, 0, sizeof(g_unitOwners)); // offered again by the next frame's moves
         }
@@ -1160,6 +1249,18 @@ namespace kamite::coop
         void beforeMove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t obj = GPR_U32(ctx, 5);
+            if (isGene(obj) && obj == player1() && (g_testCloseUp || g_testCloseUpFrames)) // test: closeup
+            {
+                if (g_testCloseUp)
+                {
+                    const uint32_t gene = g_testCloseUp == 2 ? g_p2 : obj;
+                    if (isGene(gene))
+                        callGuest(rdram, ctx, runtime, 0x124EC0u, {gene}); // the Gene's own close-up (a special's)
+                    g_testCloseUp = 0;
+                }
+                else if (--g_testCloseUpFrames == 0)
+                    callGuest(rdram, ctx, runtime, 0x138D40u, {kPlayerCam, 0u}); // cCamManager_setPlCamera
+            }
             if (g_testDown && isGene(obj)) // test: the enemy's own move clears the bit each frame; set it for the chooser
                 g_ram[(g_testDown + 0x3ACu) & PS2_RAM_MASK] |= 0x0Cu; // 4: stompable (the offer's query), 8: down (cEm00_ckDown)
             if (g_rouletteSwapped) // safety: a wheel pass that never reached its end hook
@@ -1676,6 +1777,11 @@ namespace kamite::coop
 
     uint32_t player2Object() { return g_p2; }
     void testHoldDown(uint32_t enemy) { g_testDown = enemy; }
+    void testCloseUp(int player, uint32_t frames)
+    {
+        g_testCloseUp = player;
+        g_testCloseUpFrames = frames ? frames : 1u;
+    }
     uint32_t player1Object() { return player1(); }
 
     namespace
