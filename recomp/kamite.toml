@@ -114,6 +114,10 @@ flag = "coop"
 address = "0x001F7360"
 hook = "km_coop_action_begin"
 flag = "coop"
+[[patches.hooks]] # func_002D5358 entry; from cScenario_move right after the room's Move (ra 0x2C37D0): casino offers for P2
+address = "0x002D5358"
+hook = "km_coop_room_move_done"
+flag = "coop"
 [[patches.hooks]] # cScenario_moveFrame, back from func_001F7360 (lq s0): put P1 back
 address = "0x002C3660"
 hook = "km_coop_action_end"

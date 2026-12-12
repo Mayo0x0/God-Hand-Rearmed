@@ -903,6 +903,12 @@ namespace kamite::coop
         int g_actionLive = 1;
         uint32_t g_actionPlayer = 0;
 
+        // A game P2 starts with an action (a casino table: no cSubScr, the game stops the player, STP_PL, until it ends)
+        // is his like a menu: his pad in P1's slots and his data live (his gold bets and wins) while the player is stopped.
+        int g_p2Act = 0;      // frames left since an action unit of P2's alone ran (actionDone)
+        int g_p2PressedUnit = -1; // the unit the loop is running for P2 with his button down (actionUnit; the game
+                                  // clears the command bits it used, so actionDone cannot ask them any more)
+        bool g_p2Game = false; // that game is running
         uint8_t g_unitsVisited = 0; // units func_001F7360's loop reached this frame (bit per unit)
         int g_lastUnit = -1;        // the last of them: the one it fired when it ends at func_001F75D0
 
@@ -961,7 +967,7 @@ namespace kamite::coop
             {
                 seen[kind] = true;
                 KM_INFO(Game, "coop: action offer kind " << kind << " (button " << GPR_U32(ctx, 18) << ", callback 0x" << std::hex << GPR_U32(ctx, 20)
-                                                         << ") from 0x" << rd32(GPR_U32(ctx, 29)) << ", player 0x" << rd32(kPlayerObj));
+                                                         << ") from 0x" << rd32(GPR_U32(ctx, 29)) << " (its caller 0x" << rd32(GPR_U32(ctx, 29) + 0x80u + 0x0u) << " / 0x" << rd32(GPR_U32(ctx, 29) + 0xB0u) << "), player 0x" << rd32(kPlayerObj));
             }
         }
 
@@ -1007,6 +1013,11 @@ namespace kamite::coop
                 const uint32_t button = rd32(unit + 0x20u);
                 if (!buttonIn(p2, button) || buttonIn(p1, button))
                     return;
+            }
+            {
+                uint64_t command;
+                std::memcpy(&command, g_p2Rec + (0x1A0u - kPadRec), 8);
+                g_p2PressedUnit = buttonIn(command, rd32(unit + 0x20u)) ? i : -1;
             }
             g_unitLive = setLive(2);
             swapPads();
@@ -1066,6 +1077,8 @@ namespace kamite::coop
                 if (callGuest(rdram, ctx, runtime, kUnitValid, {unit}) != 0u)
                 {
                     callGuest(rdram, ctx, runtime, rd32(unit + 0x10u), {rd32(unit + 0x14u)});
+                    if (owner == 2u)
+                        g_p2Act = 120; // the table fades in first (well over 15 frames)
                     KM_INFO(Game, "coop: player " << int(owner) << "'s action (kind " << rd32(unit + 0x1Cu) << ", callback 0x" << std::hex
                                                   << rd32(unit + 0x10u) << ") runs beside the other's unit");
                 }
@@ -1079,6 +1092,9 @@ namespace kamite::coop
         void actionDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // func_001F75D0's entry: after the unit loop
         {
             unitRestore();
+            if (g_lastUnit >= 0 && g_lastUnit == g_p2PressedUnit) // P2's own unit, run with his button down: his action
+                g_p2Act = 120;                                     // (the table fades in first: well over 15 frames)
+            g_p2PressedUnit = -1;
             {
                 const uint32_t prompt = actPrompt();
                 const uint8_t was = g_promptFor;
@@ -1106,6 +1122,59 @@ namespace kamite::coop
         {
             afterUnits(rdram, ctx, runtime);
             actionRestore();
+        }
+
+        // The casino's games (blackjack, poker...) are offered by the room, not by the staff: R001Move (the room DLL r001,
+        // 0x7997C0, from cScenario_move's jalr at 0x2C37C0) asks cSceAtManager_isHit (0x2C2A98, mode 0: the area unit's
+        // +0x50 bit 31) for each table's area and offers the game to "the player". Those bits are worked out for P1 only
+        // (func_2C1AE0 from func_2C14F8, before the room's Move), so P2 was never offered a game. After the room's Move a
+        // second pass runs it with P2 as the player (his data live, his pad): each area's bit 31 says whether P2 stands in
+        // it (cSceAtManager_AtHitCheckNo 0x2C2F08 with his position) for that pass only, then back. Only this room:
+        // doors and events (the same areas elsewhere) stay P1's.
+        // shortcut: the pass also writes the room's "which table" bytes (*0x79AF00), so with both at different tables the
+        // last pass (P2's) wins for both; per player only if that shows up in play.
+        constexpr uint32_t kCasinoMove = 0x7997C0u, kSceAtManager = 0x5FEA60u, kAtGetUnit = 0x2C3118u, kAtHitCheckNo = 0x2C2F08u;
+        bool g_roomPass = false;
+        void roomMoveDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // func_002D5358 entry; $s0 = the scenario
+        {
+            if (GPR_U32(ctx, 31) != 0x2C37D0u) // only cScenario_move's call right after the room's Move
+                return;
+            const uint32_t p1 = player1();
+            if (g_roomPass || !g_p2 || !isGene(g_p2) || !isGene(p1) || hp(g_p2) <= 0 || screenOpen() || g_actionSwapped)
+                return;
+            const uint32_t scenario = GPR_U32(ctx, 16), room = rd32(scenario + 0xD4u);
+            if (!room || rd32(room + 0xCu) != kCasinoMove || !runtime->hasFunction(kCasinoMove))
+                return;
+            const uint32_t pos = callVirtual(rdram, ctx, runtime, g_p2, 0x68u, {});
+            if (!pos)
+                return;
+            const uint32_t sp = GPR_U32(ctx, 29), vec = (sp - 0x100u) & ~0xFu;
+            std::memcpy(g_ram + (vec & PS2_RAM_MASK), g_ram + (pos & PS2_RAM_MASK), 16);
+            SET_GPR_U32(ctx, 29, vec - 0x40u);
+            std::vector<std::pair<uint32_t, uint32_t>> saved; // area unit +0x50, as it was
+            for (uint32_t id = 0; id < 64u; ++id)
+            {
+                const uint32_t unit = callGuest(rdram, ctx, runtime, kAtGetUnit, {kSceAtManager, id});
+                if (!unit)
+                    continue;
+                const uint32_t bits = rd32(unit + 0x50u);
+                saved.emplace_back(unit, bits);
+                const bool in = callGuest(rdram, ctx, runtime, kAtHitCheckNo, {kSceAtManager, vec, id}) != 0u;
+                wr32(unit + 0x50u, in ? (bits | 0x80000000u) : (bits & 0x7FFFFFFFu));
+            }
+            const uint32_t player = rd32(kPlayerObj);
+            const int live = setLive(2);
+            swapPads();
+            wr32(kPlayerObj, g_p2);
+            g_roomPass = true;
+            callGuest(rdram, ctx, runtime, kCasinoMove, {});
+            g_roomPass = false;
+            wr32(kPlayerObj, player);
+            swapPads();
+            setLive(live);
+            for (const auto &[unit, bits] : saved)
+                wr32(unit + 0x50u, bits);
+            SET_GPR_U32(ctx, 29, sp);
         }
 
         // ---- Menus for player 2 -----------------------------------------------------------------------------------------
@@ -1143,8 +1212,36 @@ namespace kamite::coop
             std::memcpy(gw + kPadRec, g_p2Rec, kPadRecSize);
         }
 
+        void p2GameFrame()
+        {
+            const bool stopped = (rd32(work::kAddress + 0x5D8u) & 0x80000000u) != 0u; // STP_PL
+            if (g_p2Act > 0)
+                --g_p2Act;
+            if (!g_p2Game && g_p2Act > 0 && stopped && !screenOpen() && !g_menuP2 && g_p2 && isGene(g_p2))
+            {
+                g_p2Game = true;
+                g_p2Act = 0;
+                setLive(2);
+                KM_INFO(Game, "coop: player 2's game (started by his action): his pad and data");
+            }
+            if (!g_p2Game)
+                return;
+            if (!stopped || !g_p2 || !isGene(g_p2))
+            {
+                g_p2Game = false;
+                setLive(1);
+                saveP2Data();
+                KM_INFO(Game, "coop: player 2's game ends");
+                return;
+            }
+            padP2IntoP1();
+        }
+
         void menuFrame()
         {
+            p2GameFrame();
+            if (g_p2Game)
+                return;
             const uint32_t pressed2 = rd32(work::kAddress + kPadBlock + 0x08u); // the pad-2 block's pressed bits
             if (!screenOpen())
             {
@@ -1855,9 +1952,9 @@ namespace kamite::coop
         template <class Ar>
         void coopState(Ar &ar)
         {
-            uint32_t version = 3u;
+            uint32_t version = 4u;
             ar.raw(&version, 4);
-            if (version < 1u || version > 3u)
+            if (version < 1u || version > 4u)
                 throw ps2x::state::Error("kamite.coop: unknown version");
             const auto pod = [&ar](auto &v) { ar.raw(&v, sizeof(v)); };
             pod(g_wantP2), pod(g_p2Rec), pod(g_p2), pod(g_p2BarOf), pod(g_p2Bar), pod(g_leads), pod(g_leadP1);
@@ -1879,6 +1976,8 @@ namespace kamite::coop
                 ps2x::state::fields(ar, file);
                 g_hostP2File = std::move(file), g_hostP2FileSet = true;
             }
+            if (version >= 4u)
+                pod(g_p2Act), pod(g_p2Game);
             std::vector<uint32_t> targets;
             for (const auto &e : g_target)
                 targets.insert(targets.end(), {e.first, e.second});
@@ -1918,6 +2017,7 @@ namespace kamite::coop
         ps2xRegisterHostHook("km_coop_action_end", &actionEnd);
         ps2xRegisterHostHook("km_coop_action_set", &actionSet);
         ps2xRegisterHostHook("km_coop_action_unit", &actionUnit);
+        ps2xRegisterHostHook("km_coop_room_move_done", &roomMoveDone);
         ps2xRegisterHostHook("km_coop_action_done", &actionDone);
         ps2xRegisterHostHook("km_coop_heat_add", &heatAdd);
         const char *v = std::getenv("KAMITE_COOP");
