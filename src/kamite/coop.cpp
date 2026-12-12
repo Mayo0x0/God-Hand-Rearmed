@@ -474,6 +474,26 @@ namespace kamite::coop
             g_wheelHidden = true;
         }
 
+        // The floating button prompt (cCockActButton at *0x3BD6E8 + 0x1380) shows the unit the loop looked at: func_1F7680
+        // sets its +0x94 bit 0 (cleared at the loop's start, func_1F75B0), and its trans (0x13C168) draws only with it set.
+        // Whose prompt it is: that unit's owner (1, 2, or 3 for both; 0 none).
+        constexpr uint32_t kActPromptPtr = 0x3BD6E8u;
+        uint32_t actPrompt() { return rd32(kActPromptPtr) ? rd32(kActPromptPtr) + 0x1380u : 0u; }
+        uint8_t g_promptFor = 0;
+
+        // Online a button prompt of the other player only (his stick to wiggle free while he is held, his stomp) is not
+        // drawn on this machine: its shown bit off for the drawing, back after (drawEnd). The trans only draws.
+        uint32_t g_promptHidden = 0;
+        void hideOthersPrompt()
+        {
+            const int me = netplay::localPlayer();
+            const uint32_t prompt = actPrompt();
+            if (!me || !prompt || (g_promptFor != 1u && g_promptFor != 2u) || g_promptFor == me || !(g_ram[(prompt + 0x94u) & PS2_RAM_MASK] & 1u))
+                return;
+            g_ram[(prompt + 0x94u) & PS2_RAM_MASK] &= 0xFEu;
+            g_promptHidden = prompt;
+        }
+
         constexpr uint32_t kRndState = 0x747B10u;                                  // Rnd (0x31CEF8): GameWork +0x670
         constexpr uint32_t kTwisterIndex = 0x3C3D08u, kTwisterState = 0x754250u; // irand / fRand0_1's twister
         constexpr uint32_t kTwisterBytes = 624u * 4u;
@@ -512,6 +532,7 @@ namespace kamite::coop
             }
             const uint32_t p1 = player1();
             hideOthersWheel();
+            hideOthersPrompt();
             // Not while the game's camera is not updated (flags +0x1028 bit 4: cCamManager_update skips cCamera_move; seen
             // 0x1 = the player camera 0x463050, 0x40 = the camera at 0x463970, 0x4 = the one at 0x463580), not without
             // P2, and not across a cut (the game's look point jumped): the view starts again from the game's camera.
@@ -607,6 +628,11 @@ namespace kamite::coop
 
         void drawEnd(uint8_t *, R5900Context *, PS2Runtime *)
         {
+            if (g_promptHidden)
+            {
+                g_ram[(g_promptHidden + 0x94u) & PS2_RAM_MASK] |= 1u;
+                g_promptHidden = 0;
+            }
             if (g_wheelHidden)
             {
                 wr32(kWheelTrans, kWheelTransFn);
@@ -1044,6 +1070,14 @@ namespace kamite::coop
         void actionDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // func_001F75D0's entry: after the unit loop
         {
             unitRestore();
+            {
+                const uint32_t prompt = actPrompt();
+                const uint8_t was = g_promptFor;
+                g_promptFor = (g_lastUnit >= 0 && prompt && (g_ram[(prompt + 0x94u) & PS2_RAM_MASK] & 1u)) ? g_unitOwners[g_lastUnit] : 0u;
+                if (g_promptFor != was && g_promptFor && g_p2)
+                    KM_INFO(Game, "coop: button prompt (kind " << rd32(kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(g_lastUnit) + 0x1Cu)
+                                                               << ") for " << (g_promptFor == 3 ? "both players" : g_promptFor == 2 ? "player 2" : "player 1"));
+            }
             sameFrameUnits(rdram, ctx, runtime);
             afterUnits(rdram, ctx, runtime);
             std::memset(g_unitOwners, 0, sizeof(g_unitOwners)); // offered again by the next frame's moves
