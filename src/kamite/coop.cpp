@@ -277,12 +277,13 @@ namespace kamite::coop
             const float dx = rdf(pa) - rdf(pb), dz = rdf(pa + 8u) - rdf(pb + 8u);
             return dx * dx + dz * dz;
         }
+        bool g_testOnP2 = false; // testEnemiesOnP2
         uint32_t chooseTarget(uint32_t enemy, uint32_t p1)
         {
             const bool p1Up = hp(p1) > 0, p2Up = hp(g_p2) > 0;
             if (!p2Up)
                 return p1;
-            if (!p1Up)
+            if (!p1Up || g_testOnP2)
                 return g_p2;
             const float d1 = dist2(enemy, p1), d2 = dist2(enemy, g_p2);
             auto it = g_target.find(enemy);
@@ -1811,6 +1812,7 @@ namespace kamite::coop
 
     uint32_t player2Object() { return g_p2; }
     void testHoldDown(uint32_t enemy) { g_testDown = enemy; }
+    void testEnemiesOnP2(bool on) { g_testOnP2 = on; }
     void testCloseUp(int player, uint32_t frames)
     {
         g_testCloseUp = player;

@@ -18,6 +18,7 @@
 //   down <game frame> [way]           the enemy nearest player 1 goes 1 m from the players' midpoint (way 0..3: quarter
 //                                     turns from player 1's +0x104; 4..7: the same from player 1; 8: the midpoint) and counts as down
 //                                     (+0x3AC bits 4 and 8: what the stomp offer asks) for 300 frames, on both alike
+//   onp2 <game frame> <0|1>           every enemy goes for player 2 (1) or chooses as usual (0), on both alike
 //   closeup <game frame> <1|2> [frames]  the game's close-up camera (func_00124EC0) on that player's Gene, back to the
 //                                     player camera after the frames (default 180), on both alike
 //

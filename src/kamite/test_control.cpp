@@ -72,6 +72,7 @@ namespace kamite::test_control
         uint32_t g_downEnemy = 0, g_downUntil = 0; // the enemy held down, until that game frame count
         struct CloseUp { uint32_t frame; int player; uint32_t frames; };
         std::vector<CloseUp> g_closeUps; // closeup, g_mutex
+        std::vector<std::pair<uint32_t, int>> g_onP2; // onp2: (game frame, on), g_mutex
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -337,6 +338,16 @@ namespace kamite::test_control
                 g_down.emplace_back(frame, way);
                 return "ok";
             }
+            if (command == "onp2")
+            {
+                uint32_t frame = 0;
+                int on = 1;
+                if (!(in >> frame >> on))
+                    return "error: onp2 <game frame> <0|1>";
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_onP2.emplace_back(frame, on);
+                return "ok";
+            }
             if (command == "closeup")
             {
                 uint32_t frame = 0, frames = 180;
@@ -517,6 +528,15 @@ namespace kamite::test_control
             if (g_downEnemy && frame >= g_downUntil)
                 g_downEnemy = 0;
             coop::testHoldDown(g_downEnemy);
+            for (auto it = g_onP2.begin(); it != g_onP2.end();)
+                if (frame >= it->first)
+                {
+                    coop::testEnemiesOnP2(it->second != 0);
+                    KM_INFO(Game, "test control: enemies on player 2 " << (it->second ? "on" : "off") << " at game frame " << frame);
+                    it = g_onP2.erase(it);
+                }
+                else
+                    ++it;
             for (auto it = g_closeUps.begin(); it != g_closeUps.end();)
                 if (frame >= it->frame)
                 {
