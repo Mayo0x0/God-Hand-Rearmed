@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -67,6 +68,8 @@ namespace kamite::test_control
         std::vector<std::pair<uint32_t, std::string>> g_dumps; // dump: (game frame count, file), g_mutex
         std::atomic<bool> g_quit{false};
         std::vector<uint32_t> g_weaken; // weaken: game frame counts, g_mutex
+        std::vector<std::pair<uint32_t, int>> g_down; // down: (game frame count, way: 0..3 quarter turns from ahead), g_mutex
+        uint32_t g_downEnemy = 0, g_downUntil = 0; // the enemy held down, until that game frame count
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -312,6 +315,26 @@ namespace kamite::test_control
                 g_weaken.push_back(frame);
                 return "ok";
             }
+            if (command == "clear")
+            {
+                uint32_t frame = 0;
+                if (!(in >> frame))
+                    return "error: clear <game frame>";
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_weaken.push_back(frame | 0x80000000u);
+                return "ok";
+            }
+            if (command == "down")
+            {
+                uint32_t frame = 0;
+                int way = 0;
+                if (!(in >> frame))
+                    return "error: down <game frame> [way 0..3]";
+                in >> way;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_down.emplace_back(frame, way);
+                return "ok";
+            }
             if (command == "quit")
             {
                 g_quit.store(true);
@@ -418,9 +441,94 @@ namespace kamite::test_control
                 }
                 else
                     ++it;
-            for (auto it = g_weaken.begin(); it != g_weaken.end();)
-                if (frame >= *it)
+            for (auto it = g_down.begin(); it != g_down.end();)
+                if (frame >= it->first)
                 {
+                    const uint32_t p1 = coop::player1Object() ? coop::player1Object() : ram32(rdram, game::GameWork::kAddress + game::GameWork::kPlayerObj);
+                    const auto pos = [rdram](uint32_t obj, int axis) {
+                        float v;
+                        std::memcpy(&v, rdram + ((ram32(rdram, obj + 0xF0u) + 4u * static_cast<uint32_t>(axis)) & kRamMask), 4);
+                        return v;
+                    };
+                    uint32_t best = 0;
+                    float bestD = 1e9f;
+                    uint32_t slot = ram32(rdram, 0x5864F0u + 0x500u) & kRamMask;
+                    for (int guard = 0; p1 && guard < 64 && slot >= 0x100000u; ++guard)
+                    {
+                        const uint32_t em = ram32(rdram, slot + 8u) & kRamMask;
+                        slot = ram32(rdram, slot + 4u) & kRamMask;
+                        if (em < 0x100000u || em + 0x600u > kRamMask)
+                            continue;
+                        uint16_t kind;
+                        int16_t hp;
+                        std::memcpy(&kind, rdram + em + 0x2FEu, 2);
+                        std::memcpy(&hp, rdram + em + 0x54Au, 2);
+                        if (kind < 0x200u || kind >= 0x280u || hp <= 0)
+                            continue;
+                        const float dx = pos(em, 0) - pos(p1, 0), dz = pos(em, 2) - pos(p1, 2), d = dx * dx + dz * dz;
+                        if (d < bestD)
+                            best = em, bestD = d;
+                    }
+                    if (best)
+                    {
+                        // In front of the players (1 m ahead of their midpoint along P1's facing), so both are offered it.
+                        const uint32_t p2 = coop::player2Object();
+                        float yaw;
+                        std::memcpy(&yaw, rdram + p1 + 0x104u, 4);
+                        const bool mid = p2 && (it->second < 4 || it->second == 8); // ways 4..7: from player 1 alone
+                        const float mx = mid ? (pos(p1, 0) + pos(p2, 0)) / 2.0f : pos(p1, 0), mz = mid ? (pos(p1, 2) + pos(p2, 2)) / 2.0f : pos(p1, 2);
+                        const float a = yaw + static_cast<float>(it->second) * 1.5707964f; // which way "ahead" is: tried in turn
+                        const float r = it->second == 8 ? 0.0f : 1.0f; // way 8: right between the two players
+                        float at[3] = {mx + r * std::sin(a), pos(p1, 1), mz + r * std::cos(a)};
+                        if (it->second == 9 && p2) // way 9: player 2 put 1.2 m beside player 1 (+x), the enemy between them
+                        {
+                            const float p2at[3] = {pos(p1, 0) + 1.2f, pos(p1, 1), pos(p1, 2)};
+                            std::memcpy(rdram + (ram32(rdram, p2 + 0xF0u) & kRamMask), p2at, 12);
+                            at[0] = pos(p1, 0) + 0.6f, at[1] = pos(p1, 1), at[2] = pos(p1, 2);
+                        }
+                        std::memcpy(rdram + (ram32(rdram, best + 0xF0u) & kRamMask), at, 12);
+                        float yaw2 = 0.0f;
+                        if (p2)
+                            std::memcpy(&yaw2, rdram + p2 + 0x104u, 4);
+                        KM_INFO(Game, "test control: p1 (" << pos(p1, 0) << ", " << pos(p1, 2) << ") yaw " << yaw << ", p2 (" << (p2 ? pos(p2, 0) : 0.0f)
+                                                           << ", " << (p2 ? pos(p2, 2) : 0.0f) << ") yaw " << yaw2 << ", enemy to (" << at[0] << ", " << at[2] << ")");
+                        g_downEnemy = best;
+                        g_downUntil = frame + 300u;
+                    }
+                    KM_INFO(Game, "test control: enemy 0x" << std::hex << best << std::dec << " down at game frame " << frame << ", way " << it->second << " (was "
+                                                           << std::sqrt(bestD) << " m from player 1)");
+                    it = g_down.erase(it);
+                }
+                else
+                    ++it;
+            if (g_downEnemy && frame >= g_downUntil)
+                g_downEnemy = 0;
+            coop::testHoldDown(g_downEnemy);
+            for (auto it = g_weaken.begin(); it != g_weaken.end();)
+                if (frame >= (*it & 0x7FFFFFFFu))
+                {
+                    const bool clear = (*it & 0x80000000u) != 0u; // clear: 0 hp for all but the enemy nearest player 1
+                    uint32_t keep = 0;
+                    if (clear)
+                    {
+                        const uint32_t p1 = coop::player1Object();
+                        float best = 1e9f;
+                        for (uint32_t s = ram32(rdram, 0x5864F0u + 0x500u) & kRamMask, guard = 0; p1 && guard < 64 && s >= 0x100000u; ++guard)
+                        {
+                            const uint32_t em = ram32(rdram, s + 8u) & kRamMask;
+                            s = ram32(rdram, s + 4u) & kRamMask;
+                            if (em < 0x100000u || em + 0x600u > kRamMask)
+                                continue;
+                            float a[3], b[3];
+                            std::memcpy(a, rdram + (ram32(rdram, em + 0xF0u) & kRamMask), 12);
+                            std::memcpy(b, rdram + (ram32(rdram, p1 + 0xF0u) & kRamMask), 12);
+                            const float d = (a[0] - b[0]) * (a[0] - b[0]) + (a[2] - b[2]) * (a[2] - b[2]);
+                            uint16_t kind;
+                            std::memcpy(&kind, rdram + em + 0x2FEu, 2);
+                            if (kind >= 0x200u && kind < 0x280u && d < best)
+                                best = d, keep = em;
+                        }
+                    }
                     // The enemy list netplay's digest walks: slot list at 0x5864F0 + 0x500, kinds 0x200..0x27F, hp +0x54A.
                     int count = 0;
                     uint32_t slot = ram32(rdram, 0x5864F0u + 0x500u) & kRamMask;
@@ -433,13 +541,13 @@ namespace kamite::test_control
                         uint16_t kind, hp;
                         std::memcpy(&kind, rdram + em + 0x2FEu, 2);
                         std::memcpy(&hp, rdram + em + 0x54Au, 2);
-                        if (kind < 0x200u || kind >= 0x280u || static_cast<int16_t>(hp) <= 1)
+                        if (kind < 0x200u || kind >= 0x280u || static_cast<int16_t>(hp) <= (clear ? 0 : 1) || em == keep)
                             continue;
-                        hp = 1u;
+                        hp = clear ? 0u : 1u;
                         std::memcpy(rdram + em + 0x54Au, &hp, 2);
                         ++count;
                     }
-                    KM_INFO(Game, "test control: " << count << " enemies to 1 hp at game frame " << frame);
+                    KM_INFO(Game, "test control: " << count << " enemies to " << (clear ? 0 : 1) << " hp at game frame " << frame);
                     it = g_weaken.erase(it);
                 }
                 else

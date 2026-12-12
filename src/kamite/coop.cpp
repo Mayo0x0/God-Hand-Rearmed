@@ -32,6 +32,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 
@@ -595,6 +596,7 @@ namespace kamite::coop
         uint8_t g_p2Heat[kHeatSize] = {};
         uint8_t g_p2Data[kDataEnd] = {}; // the fields of whichever player is not in the record
         bool g_p2DataReady = false;
+        uint32_t g_testDown = 0; // testHoldDown
         // Online both machines take player 2's data from the host's coop_p2.dat as it was in the state the host sent
         // (kamite.coop), not from their own file: the join's PC has other values or none, and the host's may change.
         std::vector<uint8_t> g_hostP2File;
@@ -883,6 +885,15 @@ namespace kamite::coop
                 return;
             const uint32_t unit = GPR_U32(ctx, 16);
             const int i = unitIndex(unit);
+            if (i >= 0 && rd32(unit + 0x10u) == kStompCallback) // log: who the stomp is offered to, as it changes
+            {
+                static uint32_t lastOffer = 0;
+                const uint32_t offer = g_unitOwners[i] | rd32(unit + 0x14u) << 4;
+                if (offer != lastOffer)
+                    KM_INFO(Game, "coop: stomp on 0x" << std::hex << rd32(unit + 0x14u) << " offered to" << ((g_unitOwners[i] & 1u) ? " p1" : "")
+                                                     << ((g_unitOwners[i] & 2u) ? " p2" : ""));
+                lastOffer = offer;
+            }
             if (i < 0 || !(g_unitOwners[i] & 2u))
                 return;
             if (g_unitOwners[i] & 1u)
@@ -908,9 +919,44 @@ namespace kamite::coop
             }
         }
 
-        void actionDone(uint8_t *, R5900Context *, PS2Runtime *) // func_001F75D0's entry: after the unit loop
+        // After the unit loop, each frame (actionEnd; also actionDone).
+        void afterUnits(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             unitRestore();
+            // Stomping together: each player's chooser offers the stomp in a unit of its own, but the loop handles one
+            // unit per button (func_1F7050), the first offered: with both beside a downed enemy P1's, and P2's press went
+            // nowhere. A stomp unit of one player only, whose player pressed its button and is not stomping yet, starts
+            // his stomp here (the callback 0x2DBCA0 with him as "the player"; a unit the loop ran left him in 0x11).
+            if (g_p2 && isGene(g_p2) && !screenOpen() && !g_actionSwapped) // not during P2's roulette pick (actionBegin)
+                for (int i = 0; i < 8; ++i)
+                {
+                    const uint32_t unit = kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(i);
+                    const uint8_t owner = g_unitOwners[i];
+                    if ((owner != 1u && owner != 2u) || rd32(unit + 0x0Cu) != 1u || rd32(unit + 0x10u) != kStompCallback)
+                        continue;
+                    const uint32_t who = owner == 2u ? g_p2 : player1();
+                    uint64_t command;
+                    std::memcpy(&command, owner == 2u ? g_p2Rec + (0x1A0u - kPadRec) : g_ram + kCommandWord, 8);
+                    const uint8_t *g = g_ram + (who & PS2_RAM_MASK);
+                    if (!isGene(who) || hp(who) <= 0 || !buttonIn(command, rd32(unit + 0x20u)) || (g[0x2F4] == 0 && g[0x2F5] == 0x11))
+                        continue;
+                    const uint32_t player = rd32(kPlayerObj);
+                    const int live = owner == 2u ? setLive(2) : g_live;
+                    wr32(kPlayerObj, who);
+                    callGuest(rdram, ctx, runtime, kStompCallback, {rd32(unit + 0x14u)});
+                    wr32(kPlayerObj, player);
+                    setLive(live);
+                    KM_INFO(Game, "coop: player " << int(owner) << " stomps 0x" << std::hex << rd32(unit + 0x14u) << " beside the other's stomp unit");
+                }
+            // A unit no longer up forgets who it was offered to (func_001F75D0, which cleared them all, runs only now and then).
+            for (int i = 0; i < 8; ++i)
+                if (rd32(kActionMgr + 0x104u + 0x44u * static_cast<uint32_t>(i) + 0x0Cu) != 1u)
+                    g_unitOwners[i] = 0;
+        }
+
+        void actionDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // func_001F75D0's entry: after the unit loop
+        {
+            afterUnits(rdram, ctx, runtime);
             std::memset(g_unitOwners, 0, sizeof(g_unitOwners)); // offered again by the next frame's moves
         }
 
@@ -926,7 +972,7 @@ namespace kamite::coop
 
         void actionEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            unitRestore();
+            afterUnits(rdram, ctx, runtime);
             actionRestore();
         }
 
@@ -1114,6 +1160,8 @@ namespace kamite::coop
         void beforeMove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t obj = GPR_U32(ctx, 5);
+            if (g_testDown && isGene(obj)) // test: the enemy's own move clears the bit each frame; set it for the chooser
+                g_ram[(g_testDown + 0x3ACu) & PS2_RAM_MASK] |= 0x0Cu; // 4: stompable (the offer's query), 8: down (cEm00_ckDown)
             if (g_rouletteSwapped) // safety: a wheel pass that never reached its end hook
                 rouletteEnd(rdram, ctx, runtime);
             actionRestore();
@@ -1230,7 +1278,8 @@ namespace kamite::coop
                 static bool stomping = false; // log: P2's stomp (mode 0 phase 0x11) as it starts
                 const bool now = g_ram[(g_p2 & PS2_RAM_MASK) + 0x2F4] == 0 && g_ram[(g_p2 & PS2_RAM_MASK) + 0x2F5] == 0x11;
                 if (now && !stomping)
-                    KM_INFO(Game, "coop: player 2 stomps");
+                    KM_INFO(Game, "coop: player 2 stomps 0x" << std::hex << rd32(g_p2 + 0x640u) << " (player 1 phase 0x" // g_p1: P1 while P2 moves
+                                                            << int(g_ram[(g_p1 & PS2_RAM_MASK) + 0x2F5]) << ")");
                 stomping = now;
             }
             {
@@ -1496,6 +1545,16 @@ namespace kamite::coop
     void onFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         ++g_frame; // the test jumps below work with co-op off too (control runs)
+        if (g_on && g_p2)
+        {
+            static bool p1Stomping = false; // log: player 1's stomp as it starts, with player 2's phase
+            const uint32_t p1 = player1();
+            const bool now = isGene(p1) && g_ram[(p1 & PS2_RAM_MASK) + 0x2F4] == 0 && g_ram[(p1 & PS2_RAM_MASK) + 0x2F5] == 0x11;
+            if (now && !p1Stomping)
+                KM_INFO(Game, "coop: player 1 stomps 0x" << std::hex << rd32(p1 + 0x640u) << " (player 2 phase 0x"
+                                                        << int(g_ram[(g_p2 & PS2_RAM_MASK) + 0x2F5]) << ")");
+            p1Stomping = now;
+        }
         if (g_on && g_p2 && !inObjectList(g_p2))
         {
             KM_INFO(Game, "coop: player 2 left with the room (frame " << g_frame << ")");
@@ -1616,6 +1675,7 @@ namespace kamite::coop
     }
 
     uint32_t player2Object() { return g_p2; }
+    void testHoldDown(uint32_t enemy) { g_testDown = enemy; }
     uint32_t player1Object() { return player1(); }
 
     namespace

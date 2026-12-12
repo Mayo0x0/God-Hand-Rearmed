@@ -14,6 +14,10 @@
 //   quit                              ends the game as closing its window does
 //   weaken <game frame>               every enemy's hp to 1 at that game frame (netplay: the same frame on both), so
 //                                     random play gets through bosses to a stage's end
+//   clear <game frame>                every enemy but the one nearest player 1 to 0 hp (a quiet room for the down test)
+//   down <game frame> [way]           the enemy nearest player 1 goes 1 m from the players' midpoint (way 0..3: quarter
+//                                     turns from player 1's +0x104; 4..7: the same from player 1; 8: the midpoint) and counts as down
+//                                     (+0x3AC bits 4 and 8: what the stomp offer asks) for 300 frames, on both alike
 //
 // Buttons: cross circle square triangle l1 r1 l2 r2 l3 r3 start select up down left right, joined with ','.
 // Pad 1 is this machine's player (in netplay: the local one); pad 2 is controller 2 (local co-op only).
