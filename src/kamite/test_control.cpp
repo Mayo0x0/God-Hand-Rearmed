@@ -73,6 +73,9 @@ namespace kamite::test_control
         struct CloseUp { uint32_t frame; int player; uint32_t frames; };
         std::vector<CloseUp> g_closeUps; // closeup, g_mutex
         std::vector<std::pair<uint32_t, int>> g_onP2; // onp2: (game frame, on), g_mutex
+        std::vector<std::pair<uint32_t, int>> g_noHitBlur; // nohitblur: (game frame, on), g_mutex
+        struct Place { uint32_t frame; int player; float x, z, yaw; };
+        std::vector<Place> g_places; // place, g_mutex
         std::atomic<uint32_t> g_p1Object{0}; // co-op's player 1: GameWork's player is P2 while P2 leads (his roulette)
 
         uint32_t ram32(const uint8_t *rdram, uint32_t address)
@@ -338,6 +341,27 @@ namespace kamite::test_control
                 g_down.emplace_back(frame, way);
                 return "ok";
             }
+            if (command == "place")
+            {
+                Place p{};
+                p.yaw = 1e9f;
+                if (!(in >> p.frame >> p.player >> p.x >> p.z) || (p.player != 1 && p.player != 2))
+                    return "error: place <game frame> <1|2> <x> <z> [yaw]";
+                in >> p.yaw;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_places.push_back(p);
+                return "ok";
+            }
+            if (command == "nohitblur")
+            {
+                uint32_t frame = 0;
+                int on = 1;
+                if (!(in >> frame >> on))
+                    return "error: nohitblur <game frame> <0|1>";
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_noHitBlur.emplace_back(frame, on);
+                return "ok";
+            }
             if (command == "onp2")
             {
                 uint32_t frame = 0;
@@ -528,6 +552,28 @@ namespace kamite::test_control
             if (g_downEnemy && frame >= g_downUntil)
                 g_downEnemy = 0;
             coop::testHoldDown(g_downEnemy);
+            for (auto it = g_places.begin(); it != g_places.end();)
+                if (frame >= it->frame)
+                {
+                    coop::testPlace(it->player, it->x, it->z, it->yaw);
+                    KM_INFO(Game, "test control: player " << it->player << " placed at (" << it->x << ", " << it->z << ") at game frame " << frame);
+                    it = g_places.erase(it);
+                }
+                else
+                    ++it;
+            for (auto it = g_noHitBlur.begin(); it != g_noHitBlur.end();)
+                if (frame >= it->first)
+                {
+                    // DBG_NO_HIT_BLUR (GameWork +0x590 bit 0x800): cEmManage_setBigHitEff makes no effect 0xF
+                    const uint32_t word = game::GameWork::kAddress + game::Dbg::word(1);
+                    uint32_t v = ram32(rdram, word);
+                    v = it->second ? (v | game::Dbg::kNoHitBlur) : (v & ~game::Dbg::kNoHitBlur);
+                    std::memcpy(rdram + word, &v, 4);
+                    KM_INFO(Game, "test control: no hit blur " << (it->second ? "on" : "off") << " at game frame " << frame);
+                    it = g_noHitBlur.erase(it);
+                }
+                else
+                    ++it;
             for (auto it = g_onP2.begin(); it != g_onP2.end();)
                 if (frame >= it->first)
                 {

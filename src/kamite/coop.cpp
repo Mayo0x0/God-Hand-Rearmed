@@ -679,6 +679,7 @@ namespace kamite::coop
         uint8_t g_p2Data[kDataEnd] = {}; // the fields of whichever player is not in the record
         bool g_p2DataReady = false;
         uint32_t g_testDown = 0; // testHoldDown
+        struct TestPlace { int player = 0; float x = 0, z = 0, yaw = 1e9f; } g_testPlace; // testPlace, done in a Gene's move
         int g_testCloseUp = 0;            // testCloseUp: the player still to get it (run in the next Gene move)
         uint32_t g_testCloseUpFrames = 0; // then the frames left until the player camera is back
         // Online both machines take player 2's data from the host's coop_p2.dat as it was in the state the host sent
@@ -955,6 +956,13 @@ namespace kamite::coop
             const int i = unitIndex(GPR_U32(ctx, 3));
             if (i >= 0)
                 g_unitOwners[i] |= (g_p2 && rd32(kPlayerObj) == g_p2) ? 2u : 1u;
+            static std::unordered_map<uint32_t, bool> seen; // log: each kind of offer once, with who offers it
+            if (const uint32_t kind = GPR_U32(ctx, 17); !seen[kind])
+            {
+                seen[kind] = true;
+                KM_INFO(Game, "coop: action offer kind " << kind << " (button " << GPR_U32(ctx, 18) << ", callback 0x" << std::hex << GPR_U32(ctx, 20)
+                                                         << ") from 0x" << rd32(GPR_U32(ctx, 29)) << ", player 0x" << rd32(kPlayerObj));
+            }
         }
 
         void unitRestore()
@@ -1284,6 +1292,24 @@ namespace kamite::coop
         void beforeMove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t obj = GPR_U32(ctx, 5);
+            if (isGene(obj) && obj == player1() && g_testPlace.player) // test: place (the Gene's own setter, vtable +0x70)
+            {
+                const uint32_t gene = g_testPlace.player == 2 ? g_p2 : obj;
+                const uint32_t pos = isGene(gene) ? callVirtual(rdram, ctx, runtime, gene, 0x68u, {}) : 0u;
+                if (pos)
+                {
+                    const uint32_t sp = GPR_U32(ctx, 29), vec = (sp - 0x100u) & ~0xFu;
+                    std::memcpy(g_ram + (vec & PS2_RAM_MASK), g_ram + (pos & PS2_RAM_MASK), 16);
+                    std::memcpy(g_ram + (vec & PS2_RAM_MASK), &g_testPlace.x, 4);
+                    std::memcpy(g_ram + ((vec + 8u) & PS2_RAM_MASK), &g_testPlace.z, 4);
+                    SET_GPR_U32(ctx, 29, vec - 0x40u);
+                    callVirtual(rdram, ctx, runtime, gene, 0x70u, {vec});
+                    SET_GPR_U32(ctx, 29, sp);
+                    if (g_testPlace.yaw < 1e8f)
+                        std::memcpy(g_ram + ((gene + 0x104u) & PS2_RAM_MASK), &g_testPlace.yaw, 4);
+                }
+                g_testPlace.player = 0;
+            }
             if (isGene(obj) && obj == player1() && (g_testCloseUp || g_testCloseUpFrames)) // test: closeup
             {
                 if (g_testCloseUp)
@@ -1813,6 +1839,7 @@ namespace kamite::coop
     uint32_t player2Object() { return g_p2; }
     void testHoldDown(uint32_t enemy) { g_testDown = enemy; }
     void testEnemiesOnP2(bool on) { g_testOnP2 = on; }
+    void testPlace(int player, float x, float z, float yaw) { g_testPlace = {player, x, z, yaw}; }
     void testCloseUp(int player, uint32_t frames)
     {
         g_testCloseUp = player;

@@ -15,7 +15,8 @@ namespace kamite::coop
     uint32_t player2Object();
     // Test (test control's down): this enemy counts as down (+0x3AC bit 4) when each player's move asks; 0: none.
     void testHoldDown(uint32_t enemy);
-    void testEnemiesOnP2(bool on); // test: every enemy goes for player 2 while he is up
+    void testEnemiesOnP2(bool on);
+    void testPlace(int player, float x, float z, float yaw); // test: that Gene put there (yaw >= 1e8: as he faces) // test: every enemy goes for player 2 while he is up
     void testCloseUp(int player, uint32_t frames); // test: the game's close-up camera on that player for the frames
     // Player 1's Gene, also while player 2 leads (his roulette: GameWork's player is P2 then). Game thread.
     uint32_t player1Object();
